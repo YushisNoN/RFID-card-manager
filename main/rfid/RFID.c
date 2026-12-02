@@ -26,6 +26,9 @@
 #include <string.h>
 #include <time.h>
 #include <stdlib.h>
+#include <stdbool.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "gui.h"
 #include "rc522.h"
 #include "driver/rc522_spi.h"
@@ -82,6 +85,18 @@ static rc522_driver_handle_t driver;
 
 /** Дескриптор экземпляра RFID-считывателя RC522. */
 static rc522_handle_t scanner;
+
+/**
+ * Признак того, что идёт регистрация неизвестной карты (экран ввода ИСУ
+ * или отправка данных). Пока он установлен, новые карты игнорируются.
+ */
+static volatile bool registration_active = false;
+
+/** UID неизвестной карты, ожидающей регистрации. */
+static RFIDCard pending_uid;
+
+/** ИСУ, введённый студентом, для отправки на сервер. */
+static char pending_isu[8];
 
 
 /* -------------------------------------------------------------------------- */
@@ -162,6 +177,75 @@ static esp_err_t read_block(rc522_handle_t scanner, rc522_picc_t *picc, uint8_t 
 }
 
 /* -------------------------------------------------------------------------- */
+/* Регистрация неизвестной карты                                              */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * @brief Показывает успех с сообщением, соответствующим действию сервера.
+ * @param[in] action Выдача, возврат или не определено.
+ */
+static void show_success_for(CardAction action)
+{
+    switch (action) {
+        case CARD_ACTION_ISSUED:   gui_show_issued();   break;
+        case CARD_ACTION_RETURNED: gui_show_returned(); break;
+        default:                   gui_show_success();  break;
+    }
+}
+
+/**
+ * @brief Задача отправки UID и ИСУ на сервер для регистрации карты.
+ *
+ * @param[in] arg Не используется.
+ *
+ * @details Выполняется отдельно от задачи LVGL, чтобы сетевой запрос не
+ *          блокировал интерфейс. По завершении показывает результат и
+ *          снимает блокировку обработки карт.
+ */
+static void register_card_task(void *arg)
+{
+    (void)arg;
+
+    CardAction action = CARD_ACTION_UNKNOWN;
+    esp_err_t result = sendNewCard(pending_uid, pending_isu, &action);
+    if (result == ESP_OK) {
+        ESP_LOGI(TAG, "Card registered");
+        show_success_for(action);
+    } else {
+        ESP_LOGW(TAG, "Card registration failed: %s", esp_err_to_name(result));
+        gui_show_error();
+    }
+
+    registration_active = false;
+    vTaskDelete(NULL);
+}
+
+/**
+ * @brief Обработчик результата ввода ИСУ на экране GUI.
+ *
+ * @param[in] isu Строка из 6 цифр или NULL, если ввод отменён по бездействию.
+ *
+ * @details Вызывается из задачи LVGL. Сетевая отправка запускается в
+ *          отдельной задаче.
+ */
+static void on_isu_entered(const char *isu)
+{
+    if (isu == NULL) {
+        ESP_LOGI(TAG, "ISU input cancelled");
+        registration_active = false;
+        return;
+    }
+
+    strlcpy(pending_isu, isu, sizeof(pending_isu));
+
+    if (xTaskCreate(register_card_task, "register_card", 6144, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create registration task");
+        gui_show_error();
+        registration_active = false;
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Обработка событий RC522                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -189,7 +273,9 @@ static esp_err_t read_block(rc522_handle_t scanner, rc522_picc_t *picc, uint8_t 
  * - пытается прочитать блок 1 и выполняет деавторизацию;
  * - копирует UID карты в структуру RFIDCard;
  * - вызывает `sendRequest()` для отправки UID на сервер;
- * - отображает успешный или неуспешный результат.
+ * - отображает успешный или неуспешный результат;
+ * - если сервер сообщил, что карты нет в базе, показывает экран ввода ИСУ
+ *   и после ввода регистрирует карту через `sendNewCard()`.
  *
  * @note Ошибка чтения блока 1 не препятствует отправке UID: результат
  *       `read_block()` только записывается в журнал.
@@ -206,6 +292,11 @@ static void on_picc_state_changed(void *arg, esp_event_base_t base, int32_t even
     rc522_picc_t *picc = event->picc;
 
     if (picc->state != RC522_PICC_STATE_ACTIVE) {
+        return;
+    }
+
+    /* Идёт ввод ИСУ или регистрация карты: новые карты не обрабатываем. */
+    if (registration_active) {
         return;
     }
 
@@ -255,10 +346,17 @@ static void on_picc_state_changed(void *arg, esp_event_base_t base, int32_t even
     }
 
     /* Отправка UID на сервер и отображение результата. */
-    esp_err_t result = sendRequest(uid);
+    CardAction action = CARD_ACTION_UNKNOWN;
+    esp_err_t result = sendRequest(uid, &action);
     if (result == ESP_OK) {
         ESP_LOGI(TAG, "Card successfully accepted");
-        gui_show_success();
+        show_success_for(action);
+    }
+    else if (result == ESP_ERR_NOT_FOUND) {
+        ESP_LOGI(TAG, "Unknown card, asking for ISU");
+        pending_uid = uid;
+        registration_active = true;
+        gui_show_isu_input(on_isu_entered);
     }
     else {
         ESP_LOGW(TAG, "Card was not accepted");

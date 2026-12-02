@@ -45,6 +45,24 @@
  */
 char* SERVER_URL    = "http://91.92.43.183/api/checkUID";
 
+/**
+ * @brief URL endpoint регистрации новой карты (UID + ИСУ).
+ *
+ * @note Адрес сервера должен совпадать с SERVER_URL.
+ */
+char* SERVER_NEW_CARD_URL = "http://91.92.43.183/api/cards/new";
+
+/**
+ * @brief HTTP-статус, которым сервер сообщает, что UID карты нет в базе.
+ *
+ * @note Предположение: сервер отвечает 404 на неизвестный UID в /api/checkUID.
+ *       Если сервер сообщает об этом иначе, менять нужно здесь.
+ */
+#define HTTP_STATUS_UNKNOWN_CARD 404
+
+/** @brief Длина ИСУ в цифрах. */
+#define ISU_DIGITS 6
+
 
 /**
  * @brief Загружает сохранённые параметры Wi-Fi из NVS.
@@ -387,37 +405,149 @@ static void start_setup_server(void)
     ESP_LOGI(TAG, "Wi-Fi setup page: http://192.168.4.1");
 }
 
+/** @brief Значение "status" в ответе сервера: плата выдана. */
+#define STATUS_ISSUED   "issued"
+/** @brief Значение "status" в ответе сервера: плата возвращена. */
+#define STATUS_RETURNED "returned"
+
+/** @brief Накопитель тела HTTP-ответа. */
+typedef struct {
+    char *buf;      /**< Буфер для тела ответа. */
+    size_t size;    /**< Размер буфера. */
+    size_t len;     /**< Сколько байтов уже записано. */
+} http_body_t;
+
 /**
- * @brief Отправляет UID RFID-карты на сервер для проверки.
- * @param[in] uid RFID UID: длина и массив байтов.
- * @return Результат HTTP-операции в формате esp_err_t.
+ * @brief Обработчик событий HTTP-клиента: копирует тело ответа в буфер.
+ * @param[in] evt Событие HTTP-клиента; user_data указывает на http_body_t.
+ * @return ESP_OK.
  *
- * @details
- * Проверяет длину UID, ожидает подключения Wi-Fi не более пяти секунд,
- * формирует JSON вида {"size":N,"bytes":[...]}, а затем выполняет
- * HTTP POST-запрос на SERVER_URL с заголовком Content-Type: application/json.
- *
- * @retval ESP_OK Сервер вернул HTTP 200.
- * @retval ESP_ERR_INVALID_ARG UID имеет недопустимую длину.
- * @retval ESP_ERR_TIMEOUT Станция ESP32 не подключена к Wi-Fi.
+ * @details Лишние байты, не поместившиеся в буфер, отбрасываются.
+ */
+static esp_err_t http_event_cb(esp_http_client_event_t *evt)
+{
+    http_body_t *b = (http_body_t *)evt->user_data;
+
+    if (evt->event_id == HTTP_EVENT_ON_DATA && b != NULL &&
+        b->buf != NULL && b->size > 1 && evt->data_len > 0) {
+        size_t room = b->size - 1 - b->len;
+        size_t n = (size_t)evt->data_len < room ? (size_t)evt->data_len : room;
+        memcpy(b->buf + b->len, evt->data, n);
+        b->len += n;
+        b->buf[b->len] = '\0';
+    }
+    return ESP_OK;
+}
+
+/**
+ * @brief Пропускает пробельные символы JSON.
+ * @param[in] p Текущая позиция в строке.
+ * @return Позиция первого непробельного символа.
+ */
+static const char *skip_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        p++;
+    }
+    return p;
+}
+
+/**
+ * @brief Определяет действие сервера по полю "status" в теле ответа.
+ * @param[in] body Тело ответа, например {"status":"issued"}.
+ * @return CARD_ACTION_ISSUED, CARD_ACTION_RETURNED или CARD_ACTION_UNKNOWN,
+ *         если поля нет или значение не распознано.
+ */
+static CardAction parse_action(const char *body)
+{
+    const char *p = strstr(body, "\"status\"");
+    if (p == NULL) {
+        return CARD_ACTION_UNKNOWN;
+    }
+
+    p = skip_ws(p + strlen("\"status\""));
+    if (*p != ':') {
+        return CARD_ACTION_UNKNOWN;
+    }
+    p = skip_ws(p + 1);
+    if (*p != '"') {
+        return CARD_ACTION_UNKNOWN;
+    }
+    p++;
+
+    if (strncmp(p, STATUS_ISSUED "\"", strlen(STATUS_ISSUED) + 1) == 0) {
+        return CARD_ACTION_ISSUED;
+    }
+    if (strncmp(p, STATUS_RETURNED "\"", strlen(STATUS_RETURNED) + 1) == 0) {
+        return CARD_ACTION_RETURNED;
+    }
+    return CARD_ACTION_UNKNOWN;
+}
+
+/**
+ * @brief Формирует JSON с UID карты и, при необходимости, ИСУ.
+ * @param[in]  uid  UID карты.
+ * @param[in]  isu  Строка ИСУ или NULL, если ИСУ в запрос не входит.
+ * @param[out] out  Выходной буфер.
+ * @param[in]  size Размер выходного буфера.
+ * @retval ESP_OK JSON сформирован.
  * @retval ESP_ERR_INVALID_SIZE JSON не помещается в буфер.
- * @retval ESP_FAIL HTTP-клиент не удалось создать или произошёл иной сбой.
+ *
+ * @details Формат: {"size":N,"bytes":[...]} или
+ *          {"size":N,"bytes":[...],"isu":"123456"}.
+ */
+static esp_err_t build_uid_json(const RFIDCard *uid, const char *isu,
+                                char *out, size_t size)
+{
+    int n = snprintf(out, size, "{\"size\":%u,\"bytes\":[", uid->size);
+    if (n < 0 || (size_t)n >= size) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    size_t off = (size_t)n;
+
+    for (int i = 0; i < uid->size; i++) {
+        n = snprintf(out + off, size - off, "%s%u",
+                     i == 0 ? "" : ",", uid->bytes[i]);
+        if (n < 0 || (size_t)n >= size - off) {
+            return ESP_ERR_INVALID_SIZE;
+        }
+        off += (size_t)n;
+    }
+
+    if (isu != NULL) {
+        n = snprintf(out + off, size - off, "],\"isu\":\"%s\"}", isu);
+    } else {
+        n = snprintf(out + off, size - off, "]}");
+    }
+    if (n < 0 || (size_t)n >= size - off) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    return ESP_OK;
+}
+
+/**
+ * @brief Выполняет HTTP POST с JSON-телом и возвращает статус ответа.
+ * @param[in]  url        Адрес endpoint.
+ * @param[in]  json       Тело запроса.
+ * @param[out] status_out HTTP-статус ответа (только при ESP_OK).
+ * @param[out] resp       Буфер для тела ответа или NULL, если оно не нужно.
+ * @param[in]  resp_size  Размер буфера resp.
+ * @retval ESP_OK Запрос выполнен, статус записан в status_out.
+ * @retval ESP_ERR_TIMEOUT Станция ESP32 не подключена к Wi-Fi.
+ * @retval ESP_FAIL HTTP-клиент не удалось создать.
  * @retval Другой код Ошибка HTTP-клиента.
  *
- * @note Ответ считается успешным только при HTTP 200. Тело ответа сервером
- *       не разбирается; например, HTTP 409 также считается отказом.
+ * @details Перед отправкой ждёт подключения к Wi-Fi не более пяти секунд.
  */
-esp_err_t sendRequest(RFIDCard uid) {
-    if (uid.size == 0 || uid.size > sizeof(uid.bytes)) {
-        ESP_LOGE(TAG, "Invalid UID size: %d", uid.size);
-        return ESP_ERR_INVALID_ARG;
-    }
+static esp_err_t post_json(const char *url, const char *json, int *status_out,
+                           char *resp, size_t resp_size)
+{
     EventBits_t bits = xEventGroupWaitBits(
-    wifi_event_group,
-    WIFI_CONNECTED_BIT,
-    pdFALSE,
-    pdTRUE,
-    pdMS_TO_TICKS(5000)
+        wifi_event_group,
+        WIFI_CONNECTED_BIT,
+        pdFALSE,
+        pdTRUE,
+        pdMS_TO_TICKS(5000)
     );
 
     if (!(bits & WIFI_CONNECTED_BIT)) {
@@ -425,121 +555,163 @@ esp_err_t sendRequest(RFIDCard uid) {
         return ESP_ERR_TIMEOUT;
     }
 
-    char json[128];
+    ESP_LOGI(TAG, "POST %s: %s", url, json);
 
-    int offset = snprintf(
-        json,
-        sizeof(json),
-        "{\"size\":%d,\"bytes\":[",
-        uid.size
-    );
-
-    for (int i = 0; i < uid.size; i++) {
-        int written = snprintf(
-            json + offset,
-            sizeof(json) - offset,
-            "%s%u",
-            i == 0 ? "" : ",",
-            uid.bytes[i]
-        );
-
-        if (written < 0 || written >= sizeof(json) - offset) {
-            ESP_LOGE(TAG, "JSON buffer overflow");
-            return ESP_ERR_INVALID_SIZE;
-        }
-
-        offset += written;
+    if (resp != NULL && resp_size > 0) {
+        resp[0] = '\0';
     }
-
-    snprintf(json + offset, sizeof(json) - offset, "]}");
-
-    ESP_LOGI(TAG, "Sending UID: %s", json);
+    http_body_t body = { .buf = resp, .size = resp_size, .len = 0 };
 
     esp_http_client_config_t config = {
-        .url = SERVER_URL,
+        .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = 5000,
+        .event_handler = http_event_cb,
+        .user_data = &body,
     };
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
-
     if (client == NULL) {
         ESP_LOGE(TAG, "Failed to initialize HTTP client");
         return ESP_FAIL;
     }
 
-    ESP_ERROR_CHECK(
-        esp_http_client_set_method(client, HTTP_METHOD_POST)
-    );
-
-    esp_err_t header_err = esp_http_client_set_header(
-        client,
-        "Content-Type",
-        "application/json"
-    );
-
-    if (header_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set Content-Type: %s",
-                esp_err_to_name(header_err));
-        esp_http_client_cleanup(client);
-        return header_err;
+    esp_err_t err = esp_http_client_set_header(client, "Content-Type",
+                                               "application/json");
+    if (err == ESP_OK) {
+        err = esp_http_client_set_post_field(client, json, (int)strlen(json));
     }
-
-    int json_len = strlen(json);
-
-    esp_err_t post_err = esp_http_client_set_post_field(
-        client,
-        json,
-        json_len
-    );
-
-    if (post_err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to set POST field: %s",
-                esp_err_to_name(post_err));
-        esp_http_client_cleanup(client);
-        return post_err;
+    if (err == ESP_OK) {
+        err = esp_http_client_perform(client);
     }
-
-    // Проверяем, что HTTP-клиент действительно сохранил тело
-    char *post_data = NULL;
-    int stored_len = esp_http_client_get_post_field(client, &post_data);
-
-    ESP_LOGI(
-        TAG,
-        "POST body length: %d, expected: %d",
-        stored_len,
-        json_len
-    );
-
-    if (stored_len != json_len || post_data == NULL) {
-        ESP_LOGE(TAG, "POST body was not configured correctly");
-        esp_http_client_cleanup(client);
-        return ESP_FAIL;
-    }
-
-    esp_err_t err = esp_http_client_perform(client);
-    esp_err_t result = ESP_FAIL;
 
     if (err == ESP_OK) {
-        int status = esp_http_client_get_status_code(client);
-
-        ESP_LOGI(TAG, "HTTP Status = %d", status);
-
-        if (status == 200) {
-            result = ESP_OK;
-        }
-        else {
-            ESP_LOGW(TAG, "Server rejected UID. HTTP Status = %d", status);
-        }
-    }
-    else {
+        *status_out = esp_http_client_get_status_code(client);
+        ESP_LOGI(TAG, "HTTP Status = %d, body: %s", *status_out,
+                 (resp != NULL) ? resp : "");
+    } else {
         ESP_LOGE(TAG, "HTTP request failed: %s", esp_err_to_name(err));
-        result = err;
     }
 
     esp_http_client_cleanup(client);
+    return err;
+}
 
-    return result;
+/**
+ * @brief Отправляет UID RFID-карты на сервер для проверки.
+ * @param[in]  uid    RFID UID: длина и массив байтов.
+ * @param[out] action Выдача или возврат по полю "status" ответа; может быть NULL.
+ * @return Результат операции в формате esp_err_t.
+ *
+ * @retval ESP_OK Сервер вернул HTTP 200.
+ * @retval ESP_ERR_NOT_FOUND Сервер ответил, что UID нет в базе
+ *         (HTTP_STATUS_UNKNOWN_CARD).
+ * @retval ESP_ERR_INVALID_ARG UID имеет недопустимую длину.
+ * @retval ESP_ERR_TIMEOUT Станция ESP32 не подключена к Wi-Fi.
+ * @retval ESP_ERR_INVALID_SIZE JSON не помещается в буфер.
+ * @retval ESP_FAIL Любой другой HTTP-статус или сбой HTTP-клиента.
+ * @retval Другой код Ошибка HTTP-клиента.
+ */
+esp_err_t sendRequest(RFIDCard uid, CardAction *action) {
+    if (action != NULL) {
+        *action = CARD_ACTION_UNKNOWN;
+    }
+
+    if (uid.size == 0 || uid.size > sizeof(uid.bytes)) {
+        ESP_LOGE(TAG, "Invalid UID size: %d", uid.size);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    char json[128];
+    esp_err_t err = build_uid_json(&uid, NULL, json, sizeof(json));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "JSON buffer overflow");
+        return err;
+    }
+
+    char resp[96];
+    int status = 0;
+    err = post_json(SERVER_URL, json, &status, resp, sizeof(resp));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (status == 200) {
+        if (action != NULL) {
+            *action = parse_action(resp);
+        }
+        return ESP_OK;
+    }
+    if (status == HTTP_STATUS_UNKNOWN_CARD) {
+        ESP_LOGW(TAG, "Unknown card");
+        return ESP_ERR_NOT_FOUND;
+    }
+
+    ESP_LOGW(TAG, "Server rejected UID. HTTP Status = %d", status);
+    return ESP_FAIL;
+}
+
+/**
+ * @brief Регистрирует неизвестную карту: отправляет UID и ИСУ студента.
+ * @param[in]  uid    UID карты.
+ * @param[in]  isu    Строка ровно из 6 цифр.
+ * @param[out] action Выдача или возврат по необязательному полю "status"
+ *                    ответа; может быть NULL.
+ * @return Результат операции в формате esp_err_t.
+ *
+ * @retval ESP_OK Сервер вернул HTTP 2xx.
+ * @retval ESP_ERR_INVALID_ARG UID недопустимой длины или ИСУ не из 6 цифр.
+ * @retval ESP_ERR_TIMEOUT Станция ESP32 не подключена к Wi-Fi.
+ * @retval ESP_FAIL Сервер вернул не 2xx.
+ * @retval Другой код Ошибка HTTP-клиента.
+ *
+ * @details Тело запроса: {"size":N,"bytes":[...],"isu":"123456"},
+ *          endpoint — SERVER_NEW_CARD_URL.
+ */
+esp_err_t sendNewCard(RFIDCard uid, const char *isu, CardAction *action) {
+    if (action != NULL) {
+        *action = CARD_ACTION_UNKNOWN;
+    }
+
+    if (uid.size == 0 || uid.size > sizeof(uid.bytes)) {
+        ESP_LOGE(TAG, "Invalid UID size: %d", uid.size);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (isu == NULL || strlen(isu) != ISU_DIGITS) {
+        ESP_LOGE(TAG, "ISU must be %d digits", ISU_DIGITS);
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < ISU_DIGITS; i++) {
+        if (isu[i] < '0' || isu[i] > '9') {
+            ESP_LOGE(TAG, "ISU must contain only digits");
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+
+    char json[128];
+    esp_err_t err = build_uid_json(&uid, isu, json, sizeof(json));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "JSON buffer overflow");
+        return err;
+    }
+
+    char resp[96];
+    int status = 0;
+    err = post_json(SERVER_NEW_CARD_URL, json, &status, resp, sizeof(resp));
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    if (status >= 200 && status < 300) {
+        if (action != NULL) {
+            *action = parse_action(resp);
+        }
+        return ESP_OK;
+    }
+
+    ESP_LOGW(TAG, "Server rejected new card. HTTP Status = %d", status);
+    return ESP_FAIL;
 }
 
 
@@ -901,4 +1073,3 @@ static bool get_form_value(
 
     return false;
 }
-

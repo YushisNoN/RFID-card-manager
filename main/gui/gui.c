@@ -4,18 +4,19 @@
  *
  * @details
  * Модуль отвечает за инициализацию TFT-дисплея ST7789V, SPI-подключения,
- * LVGL и отображение пользовательского интерфейса терминала.
+ * LVGL и отображение состояния терминала.
  *
- * Интерфейс содержит заголовок, анимированную область RFID-индикатора,
- * информационную карточку со статусом и индикатор времени отображения
- * результата. Для текстовых элементов используется сгенерированный шрифт
- * rfid_font_18, который должен содержать необходимые символы кириллицы.
+ * Интерфейс статичный, без анимаций: круглая иконка и одна строка текста
+ * под ней. Цвет иконки и текста соответствует состоянию. Для текста
+ * используется сгенерированный шрифт rfid_font_18 с кириллицей.
  *
  * Поддерживаемые состояния:
  * - GUI_STATE_WAITING — ожидание карты;
  * - GUI_STATE_READING — проверка карты;
  * - GUI_STATE_SUCCESS — успешная обработка;
- * - GUI_STATE_ERROR — ошибка обработки.
+ * - GUI_STATE_ERROR — ошибка обработки;
+ * - GUI_STATE_INPUT — ввод ИСУ (6 цифр) неизвестной картой, сенсорная
+ *   клавиатура на контроллере XPT2046.
  *
  * Публичные функции изменения состояния синхронизируют доступ к LVGL
  * посредством lvgl_port_lock() и lvgl_port_unlock().
@@ -28,12 +29,17 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
 
 #include "esp_log.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
+
+#include "driver/gpio.h"
+#include "esp_lcd_touch.h"
+#include "esp_lcd_touch_xpt2046.h"
 
 #include "esp_lvgl_port.h"
 #include "lvgl.h"
@@ -64,6 +70,24 @@ static const char *TAG = "GUI";
 /** @brief GPIO линии MISO интерфейса SPI дисплея. */
 #define PIN_NUM_MISO    14
 
+/**
+ * @brief GPIO выбора тачскрина XPT2046 (T_CS).
+ *
+ * @warning Должен быть физически подключён. T_CLK, T_DIN и T_DO тачскрина
+ *          подключаются к тем же линиям, что SCK, MOSI и MISO дисплея
+ *          (GPIO13, GPIO12, GPIO14). Значение 33 выбрано как свободный GPIO.
+ */
+#define PIN_NUM_TOUCH_CS   33
+/** @brief GPIO прерывания тачскрина (T_IRQ); GPIO_NUM_NC — не используется. */
+#define PIN_NUM_TOUCH_IRQ  GPIO_NUM_NC
+
+/** @brief Поменять оси X и Y тачскрина местами (подбирается по месту). */
+#define TOUCH_SWAP_XY   false
+/** @brief Зеркалировать ось X тачскрина (подбирается по месту). */
+#define TOUCH_MIRROR_X  true
+/** @brief Зеркалировать ось Y тачскрина (подбирается по месту). */
+#define TOUCH_MIRROR_Y  false
+
 /** @brief Горизонтальное разрешение дисплея в пикселях. */
 #define LCD_H_RES       240
 /** @brief Вертикальное разрешение дисплея в пикселях. */
@@ -80,10 +104,14 @@ static const char *TAG = "GUI";
 #define COLOR_BG_TOP   0x0E1530
 /** @brief Нижний цвет фонового градиента интерфейса. */
 #define COLOR_BG_BOT   0x070B16
-/** @brief Основной цвет информационной карточки. */
+/** @brief Цвет внутреннего диска иконки и ячеек ввода. */
 #define COLOR_PANEL    0x151F35
-/** @brief Дополнительный цвет элементов интерфейса. */
+/** @brief Цвет кнопок клавиатуры и пустых ячеек. */
 #define COLOR_PANEL2   0x243453
+/** @brief Основной цвет текста. */
+#define COLOR_WHITE    0xF2F6FF
+/** @brief Вторичный цвет текста. */
+#define COLOR_GRAY     0x8493AD
 /** @brief Акцентный цвет состояния ожидания. */
 #define COLOR_CYAN     0x35D6F5
 /** @brief Акцентный цвет состояния проверки. */
@@ -92,246 +120,133 @@ static const char *TAG = "GUI";
 #define COLOR_GREEN    0x36E69A
 /** @brief Акцентный цвет ошибки. */
 #define COLOR_RED      0xFF536B
-/** @brief Основной цвет текста. */
-#define COLOR_WHITE    0xF2F6FF
-/** @brief Вторичный цвет текста. */
-#define COLOR_GRAY     0x8493AD
 
-/** @brief Размер квадратной области центральной анимации в пикселях. */
-#define HERO_SIZE      140
-/** @brief Количество дуг бесконтактного RFID-индикатора. */
+/** @brief Диаметр круглой иконки состояния в пикселях. */
+#define ICON_SIZE      120
+/** @brief Количество дуг бесконтактного RFID-значка. */
 #define WAVE_COUNT     3
-/** @brief Период анимации ожидания в миллисекундах. */
-#define WAVE_CYCLE_MS  1500
+
+/** @brief Время показа экрана успеха в миллисекундах. */
+#define SUCCESS_SHOW_MS 5000
+/** @brief Время показа экрана ошибки в миллисекундах. */
+#define ERROR_SHOW_MS   3000
+
+/** @brief Количество цифр ИСУ. */
+#define ISU_LEN          6
+/** @brief Через сколько миллисекунд без нажатий экран ввода закрывается. */
+#define INPUT_TIMEOUT_MS 30000
+/** @brief Код клавиши «стереть» (0–9 — цифры). */
+#define KEY_BACK         10
+/** @brief Код клавиши «готово». */
+#define KEY_OK           11
 
 // --------------------------------------------------
 // LVGL objects and state
 // --------------------------------------------------
 
-/** @brief Внешний анимируемый ореол вокруг RFID-индикатора. */
-static lv_obj_t *halo;
-/** @brief Круговая дуга-индикатор процесса/результата. */
-static lv_obj_t *ring;
-/** @brief Внутренний диск центрального RFID-индикатора. */
+/** @brief Круглый диск иконки; его рамка окрашивается в цвет состояния. */
 static lv_obj_t *disc;
-/** @brief Центральная точка бесконтактного индикатора. */
+/** @brief Центральная точка бесконтактного значка. */
 static lv_obj_t *dot;
 /** @brief Три дуги, изображающие бесконтактный сигнал. */
 static lv_obj_t *waves[WAVE_COUNT];
-/** @brief Линия зелёной галочки успешной обработки. */
+/** @brief Линия галочки успешной обработки. */
 static lv_obj_t *check_line;
-/** @brief Первая линия красного крестика ошибки. */
+/** @brief Первая линия крестика ошибки. */
 static lv_obj_t *cross_line1;
-/** @brief Вторая линия красного крестика ошибки. */
+/** @brief Вторая линия крестика ошибки. */
 static lv_obj_t *cross_line2;
-
-/** @brief Карточка, содержащая основной статус и поясняющий текст. */
-static lv_obj_t *info_card;
-/** @brief LVGL-метка основного статуса. */
+/** @brief Текст экрана успеха; задаётся перед переходом в GUI_STATE_SUCCESS. */
+static const char *success_text = "Успешно";
+/** @brief Единственная текстовая метка статуса. */
 static lv_obj_t *status_label;
-/** @brief LVGL-метка дополнительной подсказки. */
-static lv_obj_t *hint_label;
-/** @brief Полоса обратного отсчёта для состояний результата. */
-static lv_obj_t *timer_bar;
+
+/** @brief Контейнер экрана ввода ИСУ (заголовок, поле и клавиатура). */
+static lv_obj_t *input_cont;
+
+
+/** @brief Ячейки поля ввода ИСУ. */
+static lv_obj_t *isu_cells[ISU_LEN];
+/** @brief Метки с цифрами внутри ячеек. */
+static lv_obj_t *isu_cell_lbl[ISU_LEN];
+/** @brief Кнопки цифр 0–9. */
+static lv_obj_t *digit_btns[10];
+/** @brief Кнопка «стереть». */
+static lv_obj_t *back_btn;
+/** @brief Кнопка «готово». */
+static lv_obj_t *ok_btn;
+
+/** @brief Введённые цифры ИСУ (строка с нулевым терминатором). */
+static char isu_buf[ISU_LEN + 1];
+/** @brief Сколько цифр ИСУ уже введено. */
+static uint8_t isu_len;
+/** @brief Обработчик результата ввода ИСУ. */
+static gui_isu_cb_t input_cb;
 
 /** @brief Таймер автоматического возврата к экрану ожидания. */
 static lv_timer_t *return_timer;
+
+// --- ВСТАВИТЬ ОТСЮДА ---
+static lv_indev_t *touch_indev = NULL;
+static esp_lcd_panel_io_handle_t touch_io = NULL;
+
+static void touch_debug_timer(lv_timer_t *t)
+{
+    (void)t;
+    if (touch_indev != NULL &&
+        lv_indev_get_state(touch_indev) == LV_INDEV_STATE_PRESSED) {
+        lv_point_t p;
+        lv_indev_get_point(touch_indev, &p);
+        ESP_LOGI(TAG, "LVGL Touch: x=%d, y=%d", (int)p.x, (int)p.y);
+    }
+
+    if (touch_io != NULL) {
+        uint8_t rx[2] = {0}, rz1[2] = {0}, rz2[2] = {0};
+        esp_lcd_panel_io_rx_param(touch_io, 0xD0, rx, 2);
+        esp_lcd_panel_io_rx_param(touch_io, 0xB0, rz1, 2);
+        esp_lcd_panel_io_rx_param(touch_io, 0xC0, rz2, 2);
+        uint16_t raw_x  = ((rx[0] << 8) | rx[1]) >> 3;
+        uint16_t raw_z1 = ((rz1[0] << 8) | rz1[1]) >> 3;
+        uint16_t raw_z2 = ((rz2[0] << 8) | rz2[1]) >> 3;
+        ESP_LOGI(TAG, "XPT2046 raw: X=%u Z1=%u Z2=%u", raw_x, raw_z1, raw_z2);
+    }
+}
+// --- ДО СЮДА ---
 
 /** @brief Текущее состояние графического интерфейса. */
 static GUI_State current_state;
 /** @brief Показывает, было ли уже установлено первое состояние интерфейса. */
 static bool state_valid = false;
 
-/**
- * @brief Внутренняя функция переключения состояния интерфейса.
- * @param[in] state Новое состояние из перечисления GUI_State.
- */
-static void set_state(GUI_State state);
-
 // --------------------------------------------------
-// Icon geometry
+// Icon geometry (внутри бокса 60x60)
 // --------------------------------------------------
 
-/** @brief Координаты точек, формирующих галочку успешной обработки. */
+/** @brief Координаты точек, формирующих галочку. */
 static const lv_point_precise_t check_pts[] = {
     {10, 31}, {24, 45}, {50, 17}
 };
-/** @brief Координаты первой диагонали крестика ошибки. */
+/** @brief Координаты первой диагонали крестика. */
 static const lv_point_precise_t cross_pts1[] = {
     {14, 14}, {46, 46}
 };
-/** @brief Координаты второй диагонали крестика ошибки. */
+/** @brief Координаты второй диагонали крестика. */
 static const lv_point_precise_t cross_pts2[] = {
     {46, 14}, {14, 46}
 };
 
-// --------------------------------------------------
-// Animation callbacks and helpers
-// --------------------------------------------------
-
-/**
- * @brief Callback изменения прозрачности LVGL-объекта.
- * @param[in] obj Объект, прозрачность которого требуется изменить.
- * @param[in] v Новое значение прозрачности.
- *
- * @details Используется анимациями ореола и других элементов интерфейса.
- */
-static void anim_opa_cb(void *obj, int32_t v)
-{
-    lv_obj_set_style_opa((lv_obj_t *)obj, (lv_opa_t)v, 0);
-}
-
-/**
- * @brief Callback изменения угла кругового индикатора.
- * @param[in] obj Объект дуги LVGL.
- * @param[in] v Новое значение угла поворота.
- */
-static void anim_rotation_cb(void *obj, int32_t v)
-{
-    lv_arc_set_rotation((lv_obj_t *)obj, v);
-}
-
-/**
- * @brief Callback обновления значения полосы прогресса.
- * @param[in] obj Объект полосы LVGL.
- * @param[in] v Новое значение индикатора.
- */
-static void anim_bar_cb(void *obj, int32_t v)
-{
-    lv_bar_set_value((lv_obj_t *)obj, v, LV_ANIM_OFF);
-}
-
-/**
- * @brief Обновляет ореол и дуги бесконтактного сигнала.
- * @param[in] obj Параметр callback LVGL; в этой функции не используется.
- * @param[in] v Текущее значение анимации в диапазоне WAVE_CYCLE_MS.
- *
- * @details
- * Одна анимация управляет прозрачностью ореола и всех трёх дуг. Это
- * синхронизирует их изменение и создаёт эффект распространяющихся волн.
- */
-static void anim_waiting_cb(void *obj, int32_t v)
-{
-    (void)obj;
-
-    int32_t h = (v < WAVE_CYCLE_MS / 2) ? v : (WAVE_CYCLE_MS - v);
-    lv_obj_set_style_opa(halo, (lv_opa_t)(30 + h * 140 / (WAVE_CYCLE_MS / 2)), 0);
-
-    for (int i = 0; i < WAVE_COUNT; i++) {
-        int32_t t = v - i * 200;
-        lv_opa_t opa = 50;
-        if (t > 0 && t < 600) {
-            int32_t tri = (t <= 300) ? t : (600 - t);
-            opa = (lv_opa_t)(50 + tri * 205 / 300);
-        }
-        lv_obj_set_style_opa(waves[i], opa, 0);
-    }
-}
-
-/**
- * @brief Запускает циклическую анимацию ожидания RFID-карты.
- *
- * @details Анимация изменяет прозрачность ореола и трёх дуг бесконтактного
- *          индикатора с периодом WAVE_CYCLE_MS.
- */
-static void start_waiting_animation(void)
-{
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, halo);
-    lv_anim_set_exec_cb(&a, anim_waiting_cb);
-    lv_anim_set_values(&a, 0, WAVE_CYCLE_MS);
-    lv_anim_set_duration(&a, WAVE_CYCLE_MS);
-    lv_anim_set_path_cb(&a, lv_anim_path_linear);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_start(&a);
-}
-
-/**
- * @brief Запускает циклическую анимацию прозрачности объекта.
- * @param[in] obj Объект LVGL для анимации.
- * @param[in] from Начальное значение прозрачности.
- * @param[in] to Конечное значение прозрачности.
- * @param[in] duration Продолжительность одного прохода в миллисекундах.
- * @param[in] delay Задержка перед запуском в миллисекундах.
- */
-static void start_pulse(lv_obj_t *obj, int32_t from, int32_t to,
-                        uint32_t duration, uint32_t delay)
-{
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, obj);
-    lv_anim_set_exec_cb(&a, anim_opa_cb);
-    lv_anim_set_values(&a, from, to);
-    lv_anim_set_duration(&a, duration);
-    lv_anim_set_playback_duration(&a, duration);
-    lv_anim_set_delay(&a, delay);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_start(&a);
-}
-
-/**
- * @brief Запускает бесконечное вращение дуги-индикатора.
- *
- * @details Используется в состоянии GUI_STATE_READING для визуализации
- *          проверки карты.
- */
-static void start_spinner(void)
-{
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, ring);
-    lv_anim_set_exec_cb(&a, anim_rotation_cb);
-    lv_anim_set_values(&a, 0, 360);
-    lv_anim_set_duration(&a, 1100);
-    lv_anim_set_path_cb(&a, lv_anim_path_linear);
-    lv_anim_set_repeat_count(&a, LV_ANIM_REPEAT_INFINITE);
-    lv_anim_start(&a);
-}
-
-/**
- * @brief Запускает обратный отсчёт на полосе состояния.
- * @param[in] ms Продолжительность отсчёта в миллисекундах.
- *
- * @details Значение полосы плавно уменьшается от 100 до 0 за указанный
- *          промежуток времени.
- */
-static void start_countdown(uint32_t ms)
-{
-    lv_bar_set_value(timer_bar, 100, LV_ANIM_OFF);
-
-    lv_anim_t a;
-    lv_anim_init(&a);
-    lv_anim_set_var(&a, timer_bar);
-    lv_anim_set_exec_cb(&a, anim_bar_cb);
-    lv_anim_set_values(&a, 100, 0);
-    lv_anim_set_duration(&a, ms);
-    lv_anim_set_path_cb(&a, lv_anim_path_linear);
-    lv_anim_start(&a);
-}
-
-/**
- * @brief Останавливает анимации интерфейса и сбрасывает их основные параметры.
- *
- * @details Удаляет анимации, связанные с ореолом, дугой, полосой прогресса
- *          и волнами. После остановки прозрачность волн и ореола, а также
- *          угол дуги возвращаются к исходным значениям.
- */
-static void stop_all_animations(void)
-{
-    lv_anim_delete(halo, NULL);
-    lv_anim_delete(ring, NULL);
-    lv_anim_delete(timer_bar, NULL);
-    for (int i = 0; i < WAVE_COUNT; i++) {
-        lv_anim_delete(waves[i], NULL);
-    }
-
-    lv_obj_set_style_opa(halo, LV_OPA_COVER, 0);
-    for (int i = 0; i < WAVE_COUNT; i++) {
-        lv_obj_set_style_opa(waves[i], LV_OPA_COVER, 0);
-    }
-    lv_arc_set_rotation(ring, 0);
-}
+/** @brief Наконечник стрелки кнопки «стереть» (бокс 30x24). */
+static const lv_point_precise_t back_head_pts[] = {
+    {12, 2}, {3, 12}, {12, 22}
+};
+/** @brief Хвост стрелки кнопки «стереть». */
+static const lv_point_precise_t back_shaft_pts[] = {
+    {3, 12}, {27, 12}
+};
+/** @brief Галочка кнопки «готово» (бокс 30x24). */
+static const lv_point_precise_t ok_pts[] = {
+    {2, 13}, {10, 21}, {28, 3}
+};
 
 // --------------------------------------------------
 // UI helper functions
@@ -357,213 +272,11 @@ static lv_obj_t *make_box(lv_obj_t *parent, int w, int h)
 }
 
 /**
- * @brief Устанавливает общий акцентный цвет графических элементов.
- * @param[in] color Цвет в формате 0xRRGGBB.
- *
- * @details Обновляет цвет ореола, дуги, центральной точки, волн,
- *          графических значков, рамки информационной карточки и полосы.
- */
-static void set_accent_color(uint32_t color)
-{
-    lv_color_t c = lv_color_hex(color);
-
-    lv_obj_set_style_border_color(halo, c, 0);
-    lv_obj_set_style_arc_color(ring, c, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(dot, c, 0);
-
-    for (int i = 0; i < WAVE_COUNT; i++) {
-        lv_obj_set_style_arc_color(waves[i], c, LV_PART_MAIN);
-    }
-
-    lv_obj_set_style_line_color(check_line, c, 0);
-    lv_obj_set_style_line_color(cross_line1, c, 0);
-    lv_obj_set_style_line_color(cross_line2, c, 0);
-
-    lv_obj_set_style_border_color(info_card, c, 0);
-    lv_obj_set_style_bg_color(timer_bar, c, LV_PART_INDICATOR);
-}
-
-/**
- * @brief Показывает или скрывает элементы бесконтактного индикатора.
- * @param[in] show true — показать волны и центральную точку;
- *                 false — скрыть их.
- */
-static void show_waves(bool show)
-{
-    for (int i = 0; i < WAVE_COUNT; i++) {
-        if (show) lv_obj_remove_flag(waves[i], LV_OBJ_FLAG_HIDDEN);
-        else      lv_obj_add_flag(waves[i], LV_OBJ_FLAG_HIDDEN);
-    }
-    if (show) lv_obj_remove_flag(dot, LV_OBJ_FLAG_HIDDEN);
-    else      lv_obj_add_flag(dot, LV_OBJ_FLAG_HIDDEN);
-}
-
-/**
- * @brief Показывает или скрывает графическую галочку.
- * @param[in] show true — показать галочку; false — скрыть её.
- */
-static void show_check(bool show)
-{
-    if (show) lv_obj_remove_flag(check_line, LV_OBJ_FLAG_HIDDEN);
-    else      lv_obj_add_flag(check_line, LV_OBJ_FLAG_HIDDEN);
-}
-
-/**
- * @brief Показывает или скрывает графический крестик ошибки.
- * @param[in] show true — показать обе линии крестика; false — скрыть их.
- */
-static void show_cross(bool show)
-{
-    if (show) {
-        lv_obj_remove_flag(cross_line1, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(cross_line2, LV_OBJ_FLAG_HIDDEN);
-    } else {
-        lv_obj_add_flag(cross_line1, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_add_flag(cross_line2, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-/**
- * @brief Обновляет основной статус и дополнительную подсказку.
- * @param[in] status Текст основного статуса.
- * @param[in] hint Текст дополнительной подсказки.
- *
- * @note Для отображения кириллицы метки используют шрифт rfid_font_18.
- */
-static void set_text(const char *status, const char *hint)
-{
-    lv_label_set_text(status_label, status);
-    lv_label_set_text(hint_label, hint);
-}
-
-// --------------------------------------------------
-// GUI state management
-// --------------------------------------------------
-
-/**
- * @brief Callback автоматического возврата интерфейса к ожиданию карты.
- * @param[in] timer Таймер LVGL, вызвавший callback.
- *
- * @details Сбрасывает сохранённый дескриптор таймера и устанавливает
- *          состояние GUI_STATE_WAITING.
- */
-static void return_to_waiting(lv_timer_t *timer)
-{
-    (void)timer;
-    return_timer = NULL;
-    set_state(GUI_STATE_WAITING);
-}
-
-/**
- * @brief Переключает интерфейс в указанное состояние.
- * @param[in] state Новое состояние GUI_State.
- *
- * @details
- * Перед настройкой нового состояния останавливает предыдущие анимации,
- * удаляет активный таймер возврата и сбрасывает видимость элементов.
- *
- * Поведение по состояниям:
- * - WAITING: голубой акцент, волны и циклическая анимация ожидания;
- * - READING: синий акцент, вращающаяся дуга и пульсация ореола;
- * - SUCCESS: зелёная галочка и возврат к ожиданию через 5000 мс;
- * - ERROR: красный крестик и возврат к ожиданию через 3000 мс.
- *
- * Повторные запросы WAITING и READING не перезапускают уже выполняющуюся
- * анимацию, если состояние уже установлено.
- *
- * @note Функция предназначена для вызова в контексте, где разрешена работа
- *       с LVGL. Публичные gui_show_*() обеспечивают блокировку LVGL.
- */
-static void set_state(GUI_State state)
-{
-    // Repeated WAITING/READING must not restart the animation
-    if (state_valid && state == current_state &&
-        (state == GUI_STATE_WAITING || state == GUI_STATE_READING)) {
-        return;
-    }
-    current_state = state;
-    state_valid = true;
-
-    if (return_timer != NULL) {
-        lv_timer_delete(return_timer);
-        return_timer = NULL;
-    }
-
-    stop_all_animations();
-
-    // defaults
-    show_waves(false);
-    show_check(false);
-    show_cross(false);
-    lv_obj_add_flag(timer_bar, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_remove_flag(halo, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
-
-    switch (state) {
-
-        case GUI_STATE_WAITING:
-            set_accent_color(COLOR_CYAN);
-            show_waves(true);
-            set_text("Приложите карту", "Поднесите её к считывателю");
-            start_waiting_animation();
-            break;
-
-        case GUI_STATE_READING:
-            set_accent_color(COLOR_BLUE);
-            show_waves(true);
-            set_text("Проверяем карту...", "Связываемся с сервером");
-
-            lv_arc_set_angles(ring, 0, 110);
-            lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
-            start_spinner();
-            start_pulse(halo, 30, 140, 700, 0);
-            break;
-
-        case GUI_STATE_SUCCESS:
-            set_accent_color(COLOR_GREEN);
-            show_check(true);
-            set_text("Карта прочитана!", "Можете забрать плату");
-
-            lv_obj_add_flag(halo, LV_OBJ_FLAG_HIDDEN);
-            lv_arc_set_rotation(ring, 270);
-            lv_arc_set_angles(ring, 0, 360);
-            lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
-
-            lv_obj_remove_flag(timer_bar, LV_OBJ_FLAG_HIDDEN);
-            start_countdown(5000);
-            return_timer = lv_timer_create(return_to_waiting, 5000, NULL);
-            break;
-
-        case GUI_STATE_ERROR:
-            set_accent_color(COLOR_RED);
-            show_cross(true);
-            set_text("Карта не распознана", "Попробуйте ещё раз");
-
-            lv_obj_add_flag(halo, LV_OBJ_FLAG_HIDDEN);
-            lv_arc_set_rotation(ring, 270);
-            lv_arc_set_angles(ring, 0, 360);
-            lv_obj_set_style_arc_opa(ring, LV_OPA_COVER, LV_PART_INDICATOR);
-
-            lv_obj_remove_flag(timer_bar, LV_OBJ_FLAG_HIDDEN);
-            start_countdown(3000);
-            return_timer = lv_timer_create(return_to_waiting, 3000, NULL);
-            break;
-    }
-}
-
-// --------------------------------------------------
-// UI construction helpers
-// --------------------------------------------------
-
-/**
- * @brief Создаёт графическую линию LVGL по заданному набору точек.
+ * @brief Создаёт линию LVGL по заданному набору точек.
  * @param[in] parent Родительский объект линии.
  * @param[in] pts Массив координат точек линии.
  * @param[in] count Количество точек в массиве.
- * @return Дескриптор созданного объекта линии.
- *
- * @details Настраивает толщину и скругление линии. Созданная линия
- *          изначально скрыта и должна быть показана отдельно.
+ * @return Дескриптор созданного объекта линии (изначально скрыт).
  *
  * @warning Массив pts должен оставаться доступным всё время жизни линии.
  */
@@ -580,16 +293,429 @@ static lv_obj_t *make_line(lv_obj_t *parent, const lv_point_precise_t *pts,
 }
 
 /**
- * @brief Создаёт все графические элементы пользовательского интерфейса.
+ * @brief Показывает или скрывает объект.
+ * @param[in] obj Объект LVGL.
+ * @param[in] show true — показать; false — скрыть.
+ */
+static void set_visible(lv_obj_t *obj, bool show)
+{
+    if (show) lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+}
+
+/**
+ * @brief Показывает бесконтактный значок (точка и дуги) или скрывает его.
+ * @param[in] show true — показать; false — скрыть.
+ */
+static void show_waves(bool show)
+{
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        set_visible(waves[i], show);
+    }
+    set_visible(dot, show);
+}
+
+/**
+ * @brief Устанавливает акцентный цвет иконки и текста.
+ * @param[in] color Цвет в формате 0xRRGGBB.
+ */
+static void set_accent_color(uint32_t color)
+{
+    lv_color_t c = lv_color_hex(color);
+
+    lv_obj_set_style_border_color(disc, c, 0);
+    lv_obj_set_style_bg_color(dot, c, 0);
+
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        lv_obj_set_style_arc_color(waves[i], c, LV_PART_MAIN);
+    }
+
+    lv_obj_set_style_line_color(check_line, c, 0);
+    lv_obj_set_style_line_color(cross_line1, c, 0);
+    lv_obj_set_style_line_color(cross_line2, c, 0);
+
+    lv_obj_set_style_text_color(status_label, c, 0);
+}
+
+/**
+ * @brief Включает или отключает кнопку.
+ * @param[in] obj Кнопка LVGL.
+ * @param[in] enabled true — кнопка активна; false — серая и не нажимается.
+ */
+static void set_enabled(lv_obj_t *obj, bool enabled)
+{
+    if (enabled) lv_obj_remove_state(obj, LV_STATE_DISABLED);
+    else         lv_obj_add_state(obj, LV_STATE_DISABLED);
+}
+
+/**
+ * @brief Перерисовывает поле ввода ИСУ и доступность кнопок.
  *
  * @details
- * Создаёт фон с вертикальным градиентом, заголовок, центральную область
- * RFID-индикатора, анимируемые дуги и ореол, графические значки результата,
- * информационную карточку, текстовые метки и полосу обратного отсчёта.
- * В конце устанавливает начальное состояние GUI_STATE_WAITING.
+ * Заполненные ячейки показывают цифру и имеют голубую рамку, следующая
+ * ячейка подсвечена белой. Когда введено 6 цифр, кнопки цифр отключаются,
+ * а «готово» включается. Пока цифр меньше шести, «готово» отключена.
+ */
+static void update_field(void)
+{
+    for (int i = 0; i < ISU_LEN; i++) {
+        char txt[2] = {0, 0};
+        uint32_t border = COLOR_PANEL2;
+
+        if (i < isu_len) {
+            txt[0] = isu_buf[i];
+            border = COLOR_CYAN;
+        } else if (i == isu_len) {
+            border = COLOR_WHITE;
+        }
+        lv_label_set_text(isu_cell_lbl[i], txt);
+        lv_obj_set_style_border_color(isu_cells[i], lv_color_hex(border), 0);
+    }
+
+    bool full = (isu_len == ISU_LEN);
+    for (int d = 0; d < 10; d++) {
+        set_enabled(digit_btns[d], !full);
+    }
+    set_enabled(back_btn, isu_len > 0);
+    set_enabled(ok_btn, full);
+}
+
+// --------------------------------------------------
+// GUI state management
+// --------------------------------------------------
+
+/** @brief Внутренняя функция переключения состояния интерфейса. */
+static void set_state(GUI_State state);
+
+/**
+ * @brief Callback автоматического возврата интерфейса к ожиданию карты.
+ * @param[in] timer Таймер LVGL, вызвавший callback.
  *
- * @note Функция должна вызываться после регистрации дисплея в LVGL и при
- *       захваченной блокировке lvgl_port.
+ * @details Таймер одноразовый (repeat_count = 1) и удаляется LVGL сам
+ *          после срабатывания, поэтому здесь достаточно сбросить указатель.
+ */
+static void return_to_waiting(lv_timer_t *timer)
+{
+    (void)timer;
+    return_timer = NULL;
+    set_state(GUI_STATE_WAITING);
+}
+
+/**
+ * @brief Запускает одноразовый таймер возврата к экрану ожидания.
+ * @param[in] ms Через сколько миллисекунд вернуться к ожиданию.
+ */
+static void schedule_return(uint32_t ms)
+{
+    return_timer = lv_timer_create(return_to_waiting, ms, NULL);
+    lv_timer_set_repeat_count(return_timer, 1);
+}
+
+/**
+ * @brief Callback закрытия экрана ввода по бездействию.
+ * @param[in] timer Таймер LVGL, вызвавший callback.
+ *
+ * @details Возвращает экран ожидания и сообщает обработчику, что ввод
+ *          отменён (вызов с NULL).
+ */
+static void input_timeout_cb(lv_timer_t *timer)
+{
+    (void)timer;
+    return_timer = NULL;
+
+    gui_isu_cb_t cb = input_cb;
+    input_cb = NULL;
+
+    set_state(GUI_STATE_WAITING);
+    if (cb != NULL) {
+        cb(NULL);
+    }
+}
+
+/**
+ * @brief Переключает интерфейс в указанное состояние.
+ * @param[in] state Новое состояние GUI_State.
+ *
+ * @details
+ * Удаляет активный таймер возврата, переключает иконку, цвет и текст.
+ *
+ * Состояния:
+ * - WAITING: голубой значок, «Приложите карту»;
+ * - READING: синий значок, «Проверяем...»;
+ * - SUCCESS: зелёная галочка, «Успешно», возврат через SUCCESS_SHOW_MS;
+ * - ERROR: красный крестик, «Ошибка», возврат через ERROR_SHOW_MS;
+ * - INPUT: экран ввода ИСУ, закрывается через INPUT_TIMEOUT_MS без нажатий.
+ *
+ * Повторный запрос WAITING или READING при том же состоянии ничего не делает.
+ *
+ * @note Вызывать только при захваченной блокировке LVGL.
+ */
+static void set_state(GUI_State state)
+{
+    if (state_valid && state == current_state &&
+        (state == GUI_STATE_WAITING || state == GUI_STATE_READING)) {
+        return;
+    }
+    current_state = state;
+    state_valid = true;
+
+    if (return_timer != NULL) {
+        lv_timer_delete(return_timer);
+        return_timer = NULL;
+    }
+
+    bool input = (state == GUI_STATE_INPUT);
+    set_visible(input_cont, input);
+    set_visible(disc, !input);
+    set_visible(status_label, !input);
+
+    switch (state) {
+
+        case GUI_STATE_INPUT:
+            isu_len = 0;
+            isu_buf[0] = '\0';
+            update_field();
+            return_timer = lv_timer_create(input_timeout_cb, INPUT_TIMEOUT_MS, NULL);
+            lv_timer_set_repeat_count(return_timer, 1);
+            break;
+
+        case GUI_STATE_WAITING:
+            show_waves(true);
+            set_visible(check_line, false);
+            set_visible(cross_line1, false);
+            set_visible(cross_line2, false);
+            set_accent_color(COLOR_CYAN);
+            lv_label_set_text(status_label, "Приложите карту");
+            break;
+
+        case GUI_STATE_READING:
+            show_waves(true);
+            set_visible(check_line, false);
+            set_visible(cross_line1, false);
+            set_visible(cross_line2, false);
+            set_accent_color(COLOR_BLUE);
+            lv_label_set_text(status_label, "Проверяем...");
+            break;
+
+        case GUI_STATE_SUCCESS:
+            show_waves(false);
+            set_visible(check_line, true);
+            set_visible(cross_line1, false);
+            set_visible(cross_line2, false);
+            set_accent_color(COLOR_GREEN);
+            lv_label_set_text(status_label, success_text);
+            schedule_return(SUCCESS_SHOW_MS);
+            break;
+
+        case GUI_STATE_ERROR:
+            show_waves(false);
+            set_visible(check_line, false);
+            set_visible(cross_line1, true);
+            set_visible(cross_line2, true);
+            set_accent_color(COLOR_RED);
+            lv_label_set_text(status_label, "Ошибка");
+            schedule_return(ERROR_SHOW_MS);
+            break;
+    }
+}
+
+// --------------------------------------------------
+// UI construction
+// --------------------------------------------------
+
+/**
+ * @brief Обработчик нажатий клавиатуры ввода ИСУ.
+ * @param[in] e Событие LVGL; user_data содержит код клавиши.
+ *
+ * @details
+ * Цифры добавляются, пока введено меньше ISU_LEN; «стереть» удаляет
+ * последнюю цифру; «готово» работает только при ровно ISU_LEN цифрах и
+ * передаёт ИСУ обработчику, переключив экран в «Проверяем...». Каждое
+ * нажатие сбрасывает таймер бездействия.
+ */
+static void key_event_cb(lv_event_t *e)
+{
+    int key = (int)(intptr_t)lv_event_get_user_data(e);
+
+    if (current_state != GUI_STATE_INPUT) {
+        return;
+    }
+    if (return_timer != NULL) {
+        lv_timer_reset(return_timer);
+    }
+
+    if (key >= 0 && key <= 9) {
+        if (isu_len < ISU_LEN) {
+            isu_buf[isu_len++] = (char)('0' + key);
+            isu_buf[isu_len] = '\0';
+        }
+    } else if (key == KEY_BACK) {
+        if (isu_len > 0) {
+            isu_buf[--isu_len] = '\0';
+        }
+    } else if (key == KEY_OK) {
+        if (isu_len != ISU_LEN) {
+            return;
+        }
+        char isu[ISU_LEN + 1];
+        memcpy(isu, isu_buf, sizeof(isu));
+
+        gui_isu_cb_t cb = input_cb;
+        input_cb = NULL;
+
+        set_state(GUI_STATE_READING);
+        if (cb != NULL) {
+            cb(isu);
+        }
+        return;
+    }
+    update_field();
+}
+
+/**
+ * @brief Создаёт кнопку клавиатуры.
+ * @param[in] parent Контейнер клавиатуры.
+ * @param[in] key Код клавиши (0–9, KEY_BACK, KEY_OK).
+ * @return Дескриптор кнопки.
+ */
+static lv_obj_t *make_key(lv_obj_t *parent, int key)
+{
+    lv_obj_t *b = lv_button_create(parent);
+    lv_obj_set_size(b, 66, 44);
+    lv_obj_set_style_radius(b, 10, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_PANEL2), 0);
+    lv_obj_set_style_bg_opa(b, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(COLOR_CYAN), LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(b, 0, 0);
+    lv_obj_set_style_border_width(b, 0, 0);
+    lv_obj_set_style_opa(b, LV_OPA_40, LV_STATE_DISABLED);
+    lv_obj_add_event_cb(b, key_event_cb, LV_EVENT_CLICKED, (void *)(intptr_t)key);
+    return b;
+}
+
+/**
+ * @brief Добавляет в кнопку значок из линий, не перехватывающий нажатия.
+ * @param[in] btn Кнопка.
+ * @param[in] pts1 Точки первой линии.
+ * @param[in] n1 Число точек первой линии.
+ * @param[in] pts2 Точки второй линии или NULL.
+ * @param[in] n2 Число точек второй линии.
+ * @param[in] color Цвет линий.
+ */
+static void add_key_icon(lv_obj_t *btn,
+                         const lv_point_precise_t *pts1, uint32_t n1,
+                         const lv_point_precise_t *pts2, uint32_t n2,
+                         uint32_t color)
+{
+    lv_obj_t *box = make_box(btn, 30, 24);
+    lv_obj_center(box);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *l1 = make_line(box, pts1, n1);
+    lv_obj_remove_flag(l1, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_line_width(l1, 4, 0);
+    lv_obj_set_style_line_color(l1, lv_color_hex(color), 0);
+
+    if (pts2 != NULL) {
+        lv_obj_t *l2 = make_line(box, pts2, n2);
+        lv_obj_remove_flag(l2, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_style_line_width(l2, 4, 0);
+        lv_obj_set_style_line_color(l2, lv_color_hex(color), 0);
+    }
+}
+
+/**
+ * @brief Создаёт экран ввода ИСУ: надписи, поле из 6 ячеек и клавиатуру.
+ * @param[in] screen Активный экран LVGL.
+ *
+ * @details Контейнер создаётся скрытым; показывается в GUI_STATE_INPUT.
+ */
+static void create_input_ui(lv_obj_t *screen)
+{
+    input_cont = make_box(screen, LCD_H_RES, LCD_V_RES);
+    lv_obj_align(input_cont, LV_ALIGN_TOP_LEFT, 0, 0);
+    lv_obj_add_flag(input_cont, LV_OBJ_FLAG_HIDDEN);
+
+    lv_obj_t *t1 = lv_label_create(input_cont);
+    lv_label_set_text(t1, "Вас нет в базе.");
+    lv_obj_set_style_text_font(t1, &rfid_font_18, 0);
+    lv_obj_set_style_text_color(t1, lv_color_hex(COLOR_WHITE), 0);
+    lv_obj_align(t1, LV_ALIGN_TOP_MID, 0, 8);
+
+    lv_obj_t *t2 = lv_label_create(input_cont);
+    lv_label_set_text(t2, "Введите свой ИСУ.");
+    lv_obj_set_style_text_font(t2, &rfid_font_18, 0);
+    lv_obj_set_style_text_color(t2, lv_color_hex(COLOR_GRAY), 0);
+    lv_obj_align(t2, LV_ALIGN_TOP_MID, 0, 30);
+
+    // Поле ввода: 6 ячеек
+    lv_obj_t *field = make_box(input_cont, 210, 44);
+    lv_obj_align(field, LV_ALIGN_TOP_MID, 0, 62);
+    lv_obj_set_flex_flow(field, LV_FLEX_FLOW_ROW);
+    lv_obj_set_style_pad_column(field, 6, 0);
+
+    for (int i = 0; i < ISU_LEN; i++) {
+        lv_obj_t *c = lv_obj_create(field);
+        lv_obj_set_size(c, 30, 44);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_remove_flag(c, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_pad_all(c, 0, 0);
+        lv_obj_set_style_radius(c, 8, 0);
+        lv_obj_set_style_bg_color(c, lv_color_hex(COLOR_PANEL), 0);
+        lv_obj_set_style_bg_opa(c, LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(c, 2, 0);
+        lv_obj_set_style_border_color(c, lv_color_hex(COLOR_PANEL2), 0);
+        lv_obj_set_style_shadow_width(c, 0, 0);
+
+        lv_obj_t *l = lv_label_create(c);
+        lv_label_set_text(l, "");
+        lv_obj_set_style_text_font(l, &rfid_font_18, 0);
+        lv_obj_set_style_text_color(l, lv_color_hex(COLOR_WHITE), 0);
+        lv_obj_center(l);
+
+        isu_cells[i] = c;
+        isu_cell_lbl[i] = l;
+    }
+
+    // Клавиатура 3x4: 1..9, стереть, 0, готово
+    lv_obj_t *pad = make_box(input_cont, 214, 194);
+    lv_obj_align(pad, LV_ALIGN_TOP_MID, 0, 118);
+    lv_obj_set_flex_flow(pad, LV_FLEX_FLOW_ROW_WRAP);
+    lv_obj_set_style_pad_row(pad, 6, 0);
+    lv_obj_set_style_pad_column(pad, 8, 0);
+
+    static const int order[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, KEY_BACK, 0, KEY_OK};
+    for (int i = 0; i < 12; i++) {
+        int key = order[i];
+        lv_obj_t *b = make_key(pad, key);
+
+        if (key == KEY_BACK) {
+            add_key_icon(b, back_head_pts, 3, back_shaft_pts, 2, COLOR_WHITE);
+            back_btn = b;
+        } else if (key == KEY_OK) {
+            add_key_icon(b, ok_pts, 3, NULL, 0, COLOR_GREEN);
+            ok_btn = b;
+        } else {
+            lv_obj_t *l = lv_label_create(b);
+            lv_label_set_text_fmt(l, "%d", key);
+            lv_obj_set_style_text_font(l, &rfid_font_18, 0);
+            lv_obj_set_style_text_color(l, lv_color_hex(COLOR_WHITE), 0);
+            lv_obj_center(l);
+            digit_btns[key] = b;
+        }
+    }
+}
+
+/**
+ * @brief Создаёт элементы пользовательского интерфейса.
+ *
+ * @details
+ * Фон с вертикальным градиентом, круглая иконка по центру (бесконтактный
+ * значок, галочка, крестик) и одна текстовая метка под ней. В конце
+ * устанавливается состояние GUI_STATE_WAITING.
+ *
+ * @note Вызывать после регистрации дисплея в LVGL при захваченной
+ *       блокировке lvgl_port.
  */
 static void create_ui(void)
 {
@@ -603,61 +729,21 @@ static void create_ui(void)
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, 0);
     lv_obj_set_style_pad_all(screen, 0, 0);
 
-    // ---------- Header ----------
-    lv_obj_t *header = lv_label_create(screen);
-    lv_label_set_text(header, "RFID TERMINAL");
-    lv_obj_set_style_text_font(header, &rfid_font_18, 0);
-    lv_obj_set_style_text_color(header, lv_color_hex(COLOR_CYAN), 0);
-    lv_obj_set_style_text_letter_space(header, 3, 0);
-    lv_obj_align(header, LV_ALIGN_TOP_MID, 0, 12);
-
-    lv_obj_t *subtitle = lv_label_create(screen);
-    lv_label_set_text(subtitle, "СИСТЕМА ИДЕНТИФИКАЦИИ");
-    lv_obj_set_style_text_font(subtitle, &rfid_font_18, 0);
-    lv_obj_set_style_text_color(subtitle, lv_color_hex(COLOR_GRAY), 0);
-    lv_obj_align(subtitle, LV_ALIGN_TOP_MID, 0, 36);
-
-    // ---------- Hero (animated icon) ----------
-    lv_obj_t *hero = make_box(screen, HERO_SIZE, HERO_SIZE);
-    lv_obj_align(hero, LV_ALIGN_TOP_MID, 0, 72);
-
-    // Pulsing halo
-    halo = make_box(hero, HERO_SIZE, HERO_SIZE);
-    lv_obj_center(halo);
-    lv_obj_set_style_radius(halo, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_border_width(halo, 2, 0);
-    lv_obj_set_style_border_color(halo, lv_color_hex(COLOR_CYAN), 0);
-
-    // Progress / status ring
-    ring = lv_arc_create(hero);
-    lv_obj_set_size(ring, 124, 124);
-    lv_obj_center(ring);
-    lv_arc_set_rotation(ring, 0);
-    lv_arc_set_bg_angles(ring, 0, 360);
-    lv_arc_set_angles(ring, 0, 110);
-    lv_obj_remove_style(ring, NULL, LV_PART_KNOB);
-    lv_obj_remove_flag(ring, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_set_style_bg_opa(ring, LV_OPA_TRANSP, 0);
-    lv_obj_set_style_border_width(ring, 0, 0);
-    lv_obj_set_style_arc_width(ring, 8, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(ring, 8, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(ring, lv_color_hex(COLOR_PANEL2), LV_PART_MAIN);
-    lv_obj_set_style_arc_rounded(ring, true, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(ring, LV_OPA_TRANSP, LV_PART_INDICATOR);
-
-    // Inner disc
-    disc = make_box(hero, 96, 96);
-    lv_obj_center(disc);
+    // Icon disc (static)
+    disc = make_box(screen, ICON_SIZE, ICON_SIZE);
+    lv_obj_align(disc, LV_ALIGN_CENTER, 0, -30);
     lv_obj_set_style_radius(disc, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(disc, lv_color_hex(COLOR_PANEL), 0);
     lv_obj_set_style_bg_opa(disc, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(disc, 4, 0);
+    lv_obj_set_style_border_color(disc, lv_color_hex(COLOR_CYAN), 0);
 
     // Contactless icon: dot + 3 arcs
-    const int wave_sizes[WAVE_COUNT] = {28, 44, 60};
+    const int wave_sizes[WAVE_COUNT] = {34, 54, 74};
     for (int i = 0; i < WAVE_COUNT; i++) {
         lv_obj_t *w = lv_arc_create(disc);
         lv_obj_set_size(w, wave_sizes[i], wave_sizes[i]);
-        lv_obj_align(w, LV_ALIGN_CENTER, -13, 0);
+        lv_obj_align(w, LV_ALIGN_CENTER, -15, 0);
         lv_arc_set_bg_angles(w, 315, 45);
         lv_obj_remove_style(w, NULL, LV_PART_KNOB);
         lv_obj_remove_flag(w, LV_OBJ_FLAG_CLICKABLE);
@@ -670,8 +756,8 @@ static void create_ui(void)
         waves[i] = w;
     }
 
-    dot = make_box(disc, 8, 8);
-    lv_obj_align(dot, LV_ALIGN_CENTER, -13, 0);
+    dot = make_box(disc, 10, 10);
+    lv_obj_align(dot, LV_ALIGN_CENTER, -15, 0);
     lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(dot, lv_color_hex(COLOR_CYAN), 0);
     lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, 0);
@@ -684,56 +770,82 @@ static void create_ui(void)
     cross_line1 = make_line(icon_box, cross_pts1, 2);
     cross_line2 = make_line(icon_box, cross_pts2, 2);
 
-    // ---------- Info card ----------
-    info_card = lv_obj_create(screen);
-    lv_obj_set_size(info_card, 220, 76);
-    lv_obj_align(info_card, LV_ALIGN_TOP_MID, 0, 222);
-    lv_obj_remove_flag(info_card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_radius(info_card, 18, 0);
-    lv_obj_set_style_bg_color(info_card, lv_color_hex(COLOR_PANEL), 0);
-    lv_obj_set_style_bg_opa(info_card, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(info_card, 2, 0);
-    lv_obj_set_style_border_color(info_card, lv_color_hex(COLOR_CYAN), 0);
-    lv_obj_set_style_border_opa(info_card, LV_OPA_60, 0);
-    lv_obj_set_style_shadow_width(info_card, 0, 0);
-    lv_obj_set_style_pad_all(info_card, 8, 0);
-    lv_obj_set_style_pad_row(info_card, 4, 0);
-    lv_obj_set_flex_flow(info_card, LV_FLEX_FLOW_COLUMN);
-    lv_obj_set_flex_align(info_card,
-                          LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER,
-                          LV_FLEX_ALIGN_CENTER);
-
-    status_label = lv_label_create(info_card);
-    lv_obj_set_width(status_label, 200);
+    // Single status label
+    status_label = lv_label_create(screen);
+    lv_obj_set_width(status_label, 220);
     lv_obj_set_style_text_font(status_label, &rfid_font_18, 0);
-    lv_obj_set_style_text_color(status_label, lv_color_hex(COLOR_WHITE), 0);
     lv_obj_set_style_text_align(status_label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(status_label, LV_ALIGN_CENTER, 0, 70);
 
-    hint_label = lv_label_create(info_card);
-    lv_obj_set_width(hint_label, 200);
-    lv_obj_set_style_text_font(hint_label, &rfid_font_18, 0);
-    lv_obj_set_style_text_color(hint_label, lv_color_hex(COLOR_GRAY), 0);
-    lv_obj_set_style_text_align(hint_label, LV_TEXT_ALIGN_CENTER, 0);
-
-    // ---------- Countdown bar ----------
-    timer_bar = lv_bar_create(screen);
-    lv_obj_set_size(timer_bar, 120, 4);
-    lv_obj_align(timer_bar, LV_ALIGN_TOP_MID, 0, 306);
-    lv_bar_set_range(timer_bar, 0, 100);
-    lv_obj_set_style_radius(timer_bar, LV_RADIUS_CIRCLE, LV_PART_MAIN);
-    lv_obj_set_style_radius(timer_bar, LV_RADIUS_CIRCLE, LV_PART_INDICATOR);
-    lv_obj_set_style_bg_color(timer_bar, lv_color_hex(COLOR_PANEL2), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(timer_bar, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(timer_bar, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_add_flag(timer_bar, LV_OBJ_FLAG_HIDDEN);
+    create_input_ui(screen);
 
     set_state(GUI_STATE_WAITING);
+    lv_timer_create(touch_debug_timer, 500, NULL);
 }
 
 // --------------------------------------------------
 // Display initialization
 // --------------------------------------------------
+
+/**
+ * @brief Инициализирует тачскрин XPT2046 и регистрирует его в LVGL.
+ * @param[in] display Дисплей LVGL, к которому привязывается тачскрин.
+ *
+ * @details
+ * Тачскрин подключается к той же шине SPI3, что и дисплей, со своим
+ * сигналом выбора PIN_NUM_TOUCH_CS. Ошибка не фатальна: интерфейс продолжит
+ * работать без касаний, о проблеме сообщит журнал.
+ */
+static void init_touch(lv_display_t *display)
+{
+    esp_lcd_panel_io_handle_t tp_io = NULL;
+    esp_lcd_panel_io_spi_config_t tp_io_config =
+        ESP_LCD_TOUCH_IO_SPI_XPT2046_CONFIG(PIN_NUM_TOUCH_CS);
+
+    esp_err_t ret = esp_lcd_new_panel_io_spi(
+        (esp_lcd_spi_bus_handle_t)LCD_HOST, &tp_io_config, &tp_io);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Touch IO initialization failed: %s", esp_err_to_name(ret));
+        return;
+    }
+
+    touch_io = tp_io;  // <-- ДОБАВИТЬ ЭТУ СТРОКУ
+
+    esp_lcd_touch_config_t tp_config = {
+        .x_max = LCD_H_RES,
+        .y_max = LCD_V_RES,
+        .rst_gpio_num = GPIO_NUM_NC,
+        .int_gpio_num = PIN_NUM_TOUCH_IRQ,
+        .levels = {
+            .reset = 0,
+            .interrupt = 0,
+        },
+        .flags = {
+            .swap_xy = TOUCH_SWAP_XY,
+            .mirror_x = TOUCH_MIRROR_X,
+            .mirror_y = TOUCH_MIRROR_Y,
+        },
+    };
+
+    esp_lcd_touch_handle_t tp = NULL;
+    ret = esp_lcd_touch_new_spi_xpt2046(tp_io, &tp_config, &tp);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "Touch controller creation failed: %s", esp_err_to_name(ret));
+        return;
+    }
+
+    const lvgl_port_touch_cfg_t touch_cfg = {
+        .disp = display,
+        .handle = tp,
+    };
+    touch_indev = lvgl_port_add_touch(&touch_cfg);  // <-- ИЗМЕНИТЬ
+    if (touch_indev == NULL) {                      // <-- ИЗМЕНИТЬ
+        ESP_LOGE(TAG, "LVGL touch registration failed");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Touch initialized");
+}
 
 /**
  * @brief Инициализирует SPI, TFT-панель, порт LVGL и пользовательский интерфейс.
@@ -864,6 +976,8 @@ esp_lcd_panel_handle_t gui_init(void)
         return NULL;
     }
 
+    init_touch(display);
+
     if (lvgl_port_lock(0)) {
         create_ui();
         lvgl_port_unlock();
@@ -872,8 +986,8 @@ esp_lcd_panel_handle_t gui_init(void)
         return NULL;
     }
 
-    ESP_LOGI(TAG, "GUI initialized successfully");
-
+    ESP_LOGI(TAG, "GUI initialized successfully ggfgfgfgfgff");
+    
     return panel_handle;
 }
 
@@ -909,30 +1023,80 @@ void gui_show_reading(void)
     }
 }
 
+static void show_success_with(const char *text);
+
 /**
  * @brief Отображает успешную обработку карты.
  *
  * @details Захватывает блокировку LVGL, переводит GUI в GUI_STATE_SUCCESS.
- *          Через пять секунд интерфейс автоматически вернётся к ожиданию.
+ *          Через SUCCESS_SHOW_MS интерфейс автоматически вернётся к ожиданию.
  */
 void gui_show_success(void)
 {
+    show_success_with("Успешно");
+}
+
+/**
+ * @brief Показывает успех с заданным текстом.
+ * @param[in] text Текст надписи (строка должна жить вечно, например литерал).
+ */
+static void show_success_with(const char *text)
+{
     if (lvgl_port_lock(0)) {
+        success_text = text;
         set_state(GUI_STATE_SUCCESS);
         lvgl_port_unlock();
     }
 }
 
 /**
+ * @brief Отображает выдачу платы: «Можете забирать плату».
+ *
+ * @details Зелёная галочка, через SUCCESS_SHOW_MS возврат к ожиданию.
+ */
+void gui_show_issued(void)
+{
+    show_success_with("Можете забирать плату");
+}
+
+/**
+ * @brief Отображает возврат платы: «Спасибо, что вернули».
+ *
+ * @details Зелёная галочка, через SUCCESS_SHOW_MS возврат к ожиданию.
+ */
+void gui_show_returned(void)
+{
+    show_success_with("Спасибо, что вернули");
+}
+
+/**
  * @brief Отображает ошибку обработки карты.
  *
  * @details Захватывает блокировку LVGL, переводит GUI в GUI_STATE_ERROR.
- *          Через три секунды интерфейс автоматически вернётся к ожиданию.
+ *          Через ERROR_SHOW_MS интерфейс автоматически вернётся к ожиданию.
  */
 void gui_show_error(void)
 {
     if (lvgl_port_lock(0)) {
         set_state(GUI_STATE_ERROR);
+        lvgl_port_unlock();
+    }
+}
+
+/**
+ * @brief Показывает экран ввода ИСУ.
+ * @param[in] cb Обработчик результата ввода.
+ *
+ * @details Захватывает блокировку LVGL и переводит GUI в GUI_STATE_INPUT.
+ *          Обработчик вызывается из задачи LVGL: с 6 цифрами после нажатия
+ *          «готово» (экран при этом уже показывает «Проверяем...») или с NULL
+ *          при закрытии по бездействию.
+ */
+void gui_show_isu_input(gui_isu_cb_t cb)
+{
+    if (lvgl_port_lock(0)) {
+        input_cb = cb;
+        set_state(GUI_STATE_INPUT);
         lvgl_port_unlock();
     }
 }
