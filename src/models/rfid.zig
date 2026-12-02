@@ -36,4 +36,8 @@ pub const RFIDCardRequest = struct {
 
     /// Массив байтов, представляющий UID RFID-карты.
     bytes: []const u8,
+
+    /// ИСУ студента. Передаётся только при регистрации новой карты.
+    /// Отсутствует в запросе POST /api/checkUID.
+    isu: ?[]const u8 = null,
 };
