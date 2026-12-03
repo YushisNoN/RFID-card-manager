@@ -210,10 +210,13 @@ async function refreshAll() {
         currentStats = stats;
         logEntries = history.items || [];
 
+        
         renderLogs();
         renderStats();
         renderStock();
+        renderDashboard();
 
+        
         console.log('Statistics updated:', currentStats);
         console.log('History updated:', logEntries);
     } catch (error) {
@@ -285,4 +288,37 @@ function formatDuration(ms) {
     }
 
     return `${minutes}м`;
+}
+
+function renderDashboard() {
+    if (!currentStats) {
+        return;
+    }
+
+    const total = Number(currentStats.total_cards);
+    const available = Number(currentStats.available_cards);
+    const issued = total - available;
+
+    document.getElementById('dashboard-total').textContent =
+        total;
+
+    document.getElementById('dashboard-available').textContent =
+        available;
+
+    document.getElementById('dashboard-issued').textContent =
+        issued >= 0 ? issued : 'ошибка';
+
+    // Считаем события за текущий день
+    const now = new Date();
+
+    const todayCount = logEntries.filter(entry => {
+        const date = new Date(entry.timestamp);
+
+        return date.getFullYear() === now.getFullYear() &&
+               date.getMonth() === now.getMonth() &&
+               date.getDate() === now.getDate();
+    }).length;
+
+    document.getElementById('dashboard-today').textContent =
+        todayCount;
 }

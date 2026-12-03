@@ -522,3 +522,265 @@ body {
         font-size: 15px;
     }
 }
+
+/* Главная панель */
+
+.dashboard-overview {
+    margin-bottom: 24px;
+}
+
+.overview-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.overview-heading h3 {
+    margin-top: 4px;
+    color: #e8e7f0;
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.5px;
+}
+
+.eyebrow {
+    color: #8b7cf6;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+}
+
+.live-indicator {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border: 1px solid #263b32;
+    border-radius: 20px;
+    background: #14231c;
+    color: #8bc9a5;
+    font-size: 11px;
+}
+
+.live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #59c98b;
+    box-shadow: 0 0 8px #59c98b66;
+}
+
+.overview-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+}
+
+.overview-card {
+    position: relative;
+    overflow: hidden;
+    min-width: 0;
+    padding: 18px;
+    border: 1px solid #292735;
+    border-radius: 12px;
+    background: linear-gradient(145deg, #1b1a27, #15141d);
+    transition: transform 0.2s, border-color 0.2s;
+}
+
+.overview-card:hover {
+    transform: translateY(-2px);
+    border-color: #45405f;
+}
+
+.overview-card::after {
+    content: "";
+    position: absolute;
+    right: -35px;
+    bottom: -45px;
+    width: 110px;
+    height: 110px;
+    border-radius: 50%;
+    background: #7968f2;
+    opacity: 0.06;
+    filter: blur(20px);
+    pointer-events: none;
+}
+
+.overview-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.overview-label {
+    color: #9693a8;
+    font-size: 12px;
+}
+
+.overview-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 30px;
+    height: 30px;
+    border: 1px solid #37334e;
+    border-radius: 8px;
+    background: #252238;
+    color: #a99cff;
+    font-size: 16px;
+}
+
+.overview-value {
+    margin-top: 18px;
+    color: #f1efff;
+    font-size: 34px;
+    font-weight: 650;
+    line-height: 1;
+    letter-spacing: -1px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+}
+
+.overview-foot {
+    margin-top: 10px;
+    color: #686679;
+    font-size: 11px;
+}
+
+.overview-available .overview-icon {
+    color: #75d6a1;
+    border-color: #294638;
+    background: #1b3025;
+}
+
+.overview-issued .overview-icon {
+    color: #e5b66d;
+    border-color: #4b3c28;
+    background: #30271b;
+}
+
+.overview-today .overview-icon {
+    color: #78b9f2;
+    border-color: #293f55;
+    background: #1b2a39;
+}
+
+/* Журнал */
+
+.table-wrap {
+    border: 1px solid #292735;
+    border-radius: 10px;
+    background: #15141d;
+}
+
+.log-table thead {
+    background: #1b1a27;
+}
+
+.log-table th {
+    padding: 12px 14px;
+    color: #858197;
+}
+
+.log-table td {
+    padding: 11px 14px;
+    border-bottom-color: #24232f;
+}
+
+.log-table tr:hover td {
+    background: #1d1b29;
+}
+
+/* Блок наличия */
+
+.stock-panel {
+    border-color: #292735;
+    border-radius: 12px;
+    background: linear-gradient(145deg, #1b1a27, #15141d);
+}
+
+.stock-panel h3 {
+    color: #9693a8;
+}
+
+.stock-bar {
+    background: #292735;
+    height: 7px;
+}
+
+.stock-fill {
+    background: linear-gradient(90deg, #7968f2, #a99cff);
+    box-shadow: 0 0 12px #7968f233;
+}
+
+.stock-text {
+    color: #e4e0ff;
+    margin-top: 4px;
+}
+
+/* Кнопки */
+
+.tab,
+.btn-refresh {
+    border-radius: 7px;
+    border-color: #302e40;
+    background: #1b1a27;
+    color: #aaa6bd;
+}
+
+.tab.active {
+    border-color: #6555ce;
+    background: #30294f;
+    color: #d9d2ff;
+}
+
+.tab:hover,
+.btn-refresh:hover {
+    border-color: #51468d;
+    background: #27233b;
+    color: #e4e0ff;
+}
+
+/* Адаптивность */
+
+@media (max-width: 1000px) {
+    .overview-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 700px) {
+    .overview-heading h3 {
+        font-size: 18px;
+    }
+
+    .overview-card {
+        padding: 15px;
+    }
+
+    .overview-value {
+        font-size: 30px;
+    }
+}
+
+@media (max-width: 400px) {
+    .overview-grid {
+        gap: 8px;
+    }
+
+    .overview-card {
+        padding: 12px;
+    }
+
+    .overview-value {
+        font-size: 26px;
+    }
+
+    .overview-label {
+        font-size: 11px;
+    }
+}
