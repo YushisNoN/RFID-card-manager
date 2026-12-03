@@ -177,12 +177,18 @@ fn handleConnection(
     std.mem.startsWith(u8, request, "GET /api/stat?") or
     std.mem.startsWith(u8, request, "GET /api/stat ");
 
+    const is_get_cards = std.mem.startsWith(u8, request, "GET /api/cards ");
+    const is_update_card = std.mem.startsWith(u8, request, "POST /api/cards/update ");
+    const is_delete_card = std.mem.startsWith(u8, request, "POST /api/cards/delete ");
+
     const is_register_by_token =
         std.mem.startsWith(u8, request, "POST /api/register-card ");
 
     var content_len: usize = 0;
     var has_content_length = false;
     var has_json_content_type = false;
+
+
 
     while (true) {
         const header_line = try reader.interface.takeDelimiterInclusive('\n');
@@ -212,6 +218,10 @@ fn handleConnection(
     }
     if (is_get_history) {
         try sendHistoryResponse(&writer.interface, db);
+        return;
+    }
+    if (is_get_cards) {
+        try sendCardsResponse(allocator, &writer.interface, db);
         return;
     }
 
@@ -245,6 +255,7 @@ fn handleConnection(
     // Статические файлы панели. Неизвестные /api/* не ищутся в public.
     if (std.mem.startsWith(u8, request, "GET ") and
         !std.mem.startsWith(u8, request, "GET /api/"))
+
     {
         const after_method = request[4..];
         const space_idx = std.mem.indexOfScalar(u8, after_method, ' ') orelse after_method.len;
@@ -258,15 +269,18 @@ fn handleConnection(
         const is_root = std.mem.eql(u8, path, "/");
         const is_registration_page =
             std.mem.eql(u8, path, "/card-registration");
+        const is_cards_page = std.mem.eql(u8, path, "/cards");
 
         const file_path = if (is_root)
             "public/index.html"
         else if (is_registration_page)
             "public/card-registration.html"
+        else if (is_cards_page)
+            "public/cards.html"
         else
             try std.fmt.allocPrint(allocator, "public{s}", .{path});
 
-        defer if (!is_root and !is_registration_page)
+        defer if (!is_root and !is_registration_page and !is_cards_page)
             allocator.free(file_path);
 
         const content = std.Io.Dir.cwd().readFileAlloc(
@@ -301,7 +315,7 @@ fn handleConnection(
         return;
     }
 
-    if (!is_check_uid and !is_register_card and !is_register_by_token) {
+    if (!is_check_uid and !is_register_card and !is_register_by_token and !is_update_card and !is_delete_card) {
         try sendResponse(
             &writer.interface,
             404,
@@ -324,6 +338,99 @@ fn handleConnection(
         try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid request body\"}");
         return;
     };
+
+    if (is_update_card) {
+        const UpdateCardRequest = struct {
+            old_uid: []const u8,
+            uid: []const u8,
+            isu: []const u8,
+            full_name: []const u8,
+        };
+
+        const parsed_upd = std.json.parseFromSlice(
+            UpdateCardRequest,
+            allocator,
+            std.mem.trim(u8, body, " \t\r\n"),
+            .{},
+        ) catch {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid JSON\"}");
+            return;
+        };
+        defer parsed_upd.deinit();
+
+        const req_data = parsed_upd.value;
+
+        var old_uid_buf: [64]u8 = undefined;
+        const old_uid = normalizeHexUid(req_data.old_uid, &old_uid_buf) orelse {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid old UID\"}");
+            return;
+        };
+
+        var new_uid_buf: [64]u8 = undefined;
+        const new_uid = normalizeHexUid(req_data.uid, &new_uid_buf) orelse {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid UID\"}");
+            return;
+        };
+
+        if (!isValidIsu(req_data.isu)) {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"ISU must contain 6 digits\"}");
+            return;
+        }
+
+        const full_name = std.mem.trim(u8, req_data.full_name, " \t\r\n");
+        if (full_name.len == 0 or full_name.len > 160) {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid full name\"}");
+            return;
+        }
+
+        const res = db.updateCard(old_uid, new_uid, req_data.isu, full_name) catch {
+            try sendResponse(&writer.interface, 500, "{\"error\":\"Database error\"}");
+            return;
+        };
+
+        switch (res) {
+            .updated => try sendResponse(&writer.interface, 200, "{\"ok\":true}"),
+            .not_found => try sendResponse(&writer.interface, 404, "{\"error\":\"Card not found\"}"),
+            .conflict => try sendResponse(&writer.interface, 409, "{\"error\":\"UID or ISU already linked to another record\"}"),
+        }
+        return;
+    }
+
+    if (is_delete_card) {
+        const DeleteCardRequest = struct {
+            uid: []const u8,
+        };
+
+        const parsed_del = std.json.parseFromSlice(
+            DeleteCardRequest,
+            allocator,
+            std.mem.trim(u8, body, " \t\r\n"),
+            .{},
+        ) catch {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid JSON\"}");
+            return;
+        };
+        defer parsed_del.deinit();
+
+        var uid_buf: [64]u8 = undefined;
+        const uid = normalizeHexUid(parsed_del.value.uid, &uid_buf) orelse {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid UID\"}");
+            return;
+        };
+
+        const deleted = db.deleteCard(uid) catch {
+            try sendResponse(&writer.interface, 500, "{\"error\":\"Database error\"}");
+            return;
+        };
+
+        if (!deleted) {
+            try sendResponse(&writer.interface, 404, "{\"error\":\"Card not found\"}");
+            return;
+        }
+
+        try sendResponse(&writer.interface, 200, "{\"ok\":true}");
+        return;
+    }
 
     if (is_register_by_token) {
         const RegistrationRequest = struct {
@@ -909,4 +1016,98 @@ fn handleCameraStat(
         200,
         "{\"ok\":true}",
     );
+}
+
+fn isValidIsu(isu: []const u8) bool {
+    if (isu.len != 6) return false;
+    for (isu) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+fn normalizeHexUid(input: []const u8, out: *[64]u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (trimmed.len != 8 and trimmed.len != 14 and trimmed.len != 20) return null;
+    for (trimmed, 0..) |c, i| {
+        const is_hex = (c >= '0' and c <= '9') or
+            (c >= 'a' and c <= 'f') or
+            (c >= 'A' and c <= 'F');
+        if (!is_hex) return null;
+        out[i] = std.ascii.toUpper(c);
+    }
+    return out[0..trimmed.len];
+}
+
+fn appendJsonEscaped(buf: []u8, offset: *usize, text: []const u8) !void {
+    for (text) |c| {
+        const esc: []const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => {
+                if (c < 0x20) continue;
+                if (offset.* >= buf.len) return error.NoSpaceLeft;
+                buf[offset.*] = c;
+                offset.* += 1;
+                continue;
+            },
+        };
+        if (offset.* + esc.len > buf.len) return error.NoSpaceLeft;
+        @memcpy(buf[offset.* .. offset.* + esc.len], esc);
+        offset.* += esc.len;
+    }
+}
+
+fn sendCardsResponse(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    db: *Database,
+) !void {
+    const cards = db.getCards(allocator) catch {
+        try sendResponse(writer, 500, "{\"error\":\"Failed to get cards\"}");
+        return;
+    };
+    defer allocator.destroy(cards);
+
+    const buffer = try allocator.alloc(u8, 65536);
+    defer allocator.free(buffer);
+
+    var offset: usize = 0;
+    const prefix = "{\"items\":[";
+    @memcpy(buffer[0..prefix.len], prefix);
+    offset += prefix.len;
+
+    for (cards.entries[0..cards.len], 0..) |entry, index| {
+        const head = try std.fmt.bufPrint(
+            buffer[offset..],
+            "{s}{{\"uid\":\"{s}\",\"isu\":\"{s}\",\"full_name\":\"",
+            .{
+                if (index == 0) "" else ",",
+                entry.uid[0..entry.uid_len],
+                entry.isu[0..entry.isu_len],
+            },
+        );
+        offset += head.len;
+
+        try appendJsonEscaped(buffer, &offset, entry.full_name[0..entry.full_name_len]);
+
+        const tail = try std.fmt.bufPrint(
+            buffer[offset..],
+            "\",\"issued\":{s},\"issued_at\":{d}}}",
+            .{
+                if (entry.issued) "true" else "false",
+                entry.issued_at_ms,
+            },
+        );
+        offset += tail.len;
+    }
+
+    const suffix = "]}";
+    @memcpy(buffer[offset .. offset + suffix.len], suffix);
+    offset += suffix.len;
+
+    try sendResponse(writer, 200, buffer[0..offset]);
 }

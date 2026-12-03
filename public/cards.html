@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Карты и люди — Учёт плат</title>
+    <link rel="stylesheet" href="style.css">
+    <style>
+        .cards-input {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: inherit;
+            padding: 6px 10px;
+            border-radius: 6px;
+            font: inherit;
+            width: 100%;
+            box-sizing: border-box;
+        }
+        .cards-actions {
+            display: flex;
+            gap: 8px;
+            white-space: nowrap;
+        }
+        .btn-danger {
+            border-color: rgba(220, 90, 90, 0.45);
+            color: #e58b8b;
+        }
+        .cards-status {
+            margin: 10px 0 0;
+            font-size: 0.9rem;
+            min-height: 1.2em;
+        }
+    </style>
+</head>
+<body>
+    <div class="app">
+        <header class="header">
+            <h1>учёт плат</h1>
+
+            <nav class="tabs">
+                <a class="tab" href="/" style="text-decoration:none;display:inline-flex;align-items:center;">
+                    мониторинг
+                </a>
+                <a class="tab active" href="/cards" style="text-decoration:none;display:inline-flex;align-items:center;">
+                    карты и люди
+                </a>
+            </nav>
+        </header>
+
+        <main class="main" style="grid-template-columns: 1fr;">
+            <section class="panel">
+                <div class="panel-header">
+                    <div>
+                        <h2>карта — человек</h2>
+                        <p id="cards-status" class="cards-status"></p>
+                    </div>
+                    <button id="refresh-cards-btn" class="btn-refresh">
+                        обновить
+                    </button>
+                </div>
+
+                <div class="table-wrap">
+                    <table class="log-table">
+                        <thead>
+                            <tr>
+                                <th>UID карты</th>
+                                <th>ИСУ</th>
+                                <th>ФИО</th>
+                                <th>состояние</th>
+                                <th>действия</th>
+                            </tr>
+                        </thead>
+                        <tbody id="cards-body"></tbody>
+                    </table>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="cards.js"></script>
+</body>
+</html>
