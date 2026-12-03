@@ -319,38 +319,11 @@ fn handleConnection(
 
         const form = parsed_form.value;
 
-        // Token должен содержать 64 hex-символа
         if (form.token.len != 64) {
-            try sendResponse(
-                &writer.interface,
-                400,
-                "{\"error\":\"Invalid token\"}",
-            );
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid token\"}");
             return;
         }
 
-        // ISU должен состоять из 6 цифр
-        if (form.isu.len != 6) {
-            try sendResponse(
-                &writer.interface,
-                400,
-                "{\"error\":\"Invalid ISU\"}",
-            );
-            return;
-        }
-
-        for (form.isu) |c| {
-            if (c < '0' or c > '9') {
-                try sendResponse(
-                    &writer.interface,
-                    400,
-                    "{\"error\":\"Invalid ISU\"}",
-                );
-                return;
-            }
-        }
-
-        // Проверяем, что token — hex
         for (form.token) |c| {
             const is_hex =
                 (c >= '0' and c <= '9') or
@@ -358,16 +331,35 @@ fn handleConnection(
                 (c >= 'A' and c <= 'F');
 
             if (!is_hex) {
-                try sendResponse(
-                    &writer.interface,
-                    400,
-                    "{\"error\":\"Invalid token\"}",
-                );
+                try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid token\"}");
                 return;
             }
         }
 
-        // Хешируем token перед поиском в БД
+        if (form.isu.len != 6) {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid ISU\"}");
+            return;
+        }
+
+        for (form.isu) |c| {
+            if (c < '0' or c > '9') {
+                try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid ISU\"}");
+                return;
+            }
+        }
+
+        const raw_full_name = form.full_name orelse {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Full name is required\"}");
+            return;
+        };
+
+        const full_name = std.mem.trim(u8, raw_full_name, " \t\r\n");
+
+        if (full_name.len == 0 or full_name.len > 160) {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid full name\"}");
+            return;
+        }
+
         var hash_bytes: [32]u8 = undefined;
 
         std.crypto.hash.sha2.Sha256.hash(
@@ -376,59 +368,38 @@ fn handleConnection(
             .{},
         );
 
-        const token_hash = std.fmt.bytesToHex(
-            hash_bytes,
-            .lower,
-        );
+        const token_hash = std.fmt.bytesToHex(hash_bytes, .lower);
 
         const result = db.registerCardByToken(
             &token_hash,
             form.isu,
+            full_name,
         ) catch {
-            try sendResponse(
-                &writer.interface,
-                500,
-                "{\"error\":\"Database error\"}",
-            );
+            try sendResponse(&writer.interface, 500, "{\"error\":\"Database error\"}");
             return;
         };
 
         switch (result) {
-            .registered => {
-                try sendResponse(
-                    &writer.interface,
-                    201,
-                    "{\"status\":\"registered\"}",
-                );
-            },
-            .idempotent => {
-                try sendResponse(
-                    &writer.interface,
-                    200,
-                    "{\"status\":\"already_registered\"}",
-                );
-            },
-            .student_not_found => {
-                try sendResponse(
-                    &writer.interface,
-                    404,
-                    "{\"error\":\"Student not found\"}",
-                );
-            },
-            .invalid_token => {
-                try sendResponse(
-                    &writer.interface,
-                    404,
-                    "{\"error\":\"Invalid or expired token\"}",
-                );
-            },
-            .conflict => {
-                try sendResponse(
-                    &writer.interface,
-                    409,
-                    "{\"error\":\"Card registration conflict\"}",
-                );
-            },
+            .registered => try sendResponse(
+                &writer.interface,
+                201,
+                "{\"status\":\"registered\"}",
+            ),
+            .idempotent => try sendResponse(
+                &writer.interface,
+                200,
+                "{\"status\":\"already_registered\"}",
+            ),
+            .invalid_token => try sendResponse(
+                &writer.interface,
+                403,
+                "{\"error\":\"Invalid or expired token\"}",
+            ),
+            .conflict => try sendResponse(
+                &writer.interface,
+                409,
+                "{\"error\":\"Card registration conflict\"}",
+            ),
         }
 
         return;

@@ -129,8 +129,14 @@ pub const Database = struct {
         const create_students =
             \\CREATE TABLE IF NOT EXISTS students (
             \\    isu VARCHAR(6) PRIMARY KEY CHECK (isu ~ '^[0-9]{6}$'),
+            \\    full_name VARCHAR(160),
             \\    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             \\);
+        ;
+
+        const add_student_full_name =
+            \\ALTER TABLE students
+            \\ADD COLUMN IF NOT EXISTS full_name VARCHAR(160);
         ;
 
         const create_cards =
@@ -197,9 +203,11 @@ pub const Database = struct {
         ;
 
         _ = try self.pool.exec(create_students, .{});
+        _ = try self.pool.exec(add_student_full_name, .{});
         _ = try self.pool.exec(create_cards, .{});
         _ = try self.pool.exec(add_isu_column, .{});
         _ = try self.pool.exec(create_isu_index, .{});
+
         _ = try self.pool.exec(add_student_fk, .{});
         _ = try self.pool.exec(registration_tokens_query, .{});
         _ = try self.pool.exec(create_events, .{});
@@ -287,7 +295,6 @@ pub const Database = struct {
     pub const TokenRegistrationResult = enum {
         registered,
         idempotent,
-        student_not_found,
         invalid_token,
         conflict,
     };
@@ -543,72 +550,91 @@ pub const Database = struct {
         self: *Database,
         token_hash: []const u8,
         isu: []const u8,
+        full_name: []const u8,
     ) !TokenRegistrationResult {
         const query =
-            \\WITH student_exists AS MATERIALIZED (
-            \\    SELECT isu FROM students WHERE isu = $2
+            \\WITH token_candidate AS MATERIALIZED (
+            \\    SELECT uid
+            \\    FROM registration_tokens
+            \\    WHERE token_hash = $1
+            \\      AND used = FALSE
+            \\      AND expires_at > NOW()
+            \\    FOR UPDATE
             \\),
-            \\claimed AS (
+            \\existing_uid AS MATERIALIZED (
+            \\    SELECT uid, isu
+            \\    FROM card_issuances
+            \\    WHERE uid = (SELECT uid FROM token_candidate)
+            \\),
+            \\existing_student_card AS MATERIALIZED (
+            \\    SELECT uid
+            \\    FROM card_issuances
+            \\    WHERE isu = $2
+            \\),
+            \\same_card AS MATERIALIZED (
+            \\    SELECT uid
+            \\    FROM card_issuances
+            \\    WHERE uid = (SELECT uid FROM token_candidate)
+            \\      AND isu = $2
+            \\),
+            \\student_row AS (
+            \\    INSERT INTO students (isu, full_name)
+            \\    SELECT $2, $3
+            \\    WHERE EXISTS (SELECT 1 FROM token_candidate)
+            \\      AND NOT EXISTS (SELECT 1 FROM existing_uid)
+            \\      AND NOT EXISTS (SELECT 1 FROM existing_student_card)
+            \\    ON CONFLICT (isu) DO UPDATE
+            \\    SET full_name = COALESCE(
+            \\        students.full_name,
+            \\        EXCLUDED.full_name
+            \\    )
+            \\    RETURNING isu
+            \\),
+            \\created_card AS (
+            \\    INSERT INTO card_issuances
+            \\        (uid, isu, issued, issued_at)
+            \\    SELECT
+            \\        token_candidate.uid,
+            \\        student_row.isu,
+            \\        FALSE,
+            \\        NULL
+            \\    FROM token_candidate
+            \\    CROSS JOIN student_row
+            \\    ON CONFLICT DO NOTHING
+            \\    RETURNING uid
+            \\),
+            \\marked_token AS (
             \\    UPDATE registration_tokens
             \\    SET used = TRUE
             \\    WHERE token_hash = $1
             \\      AND used = FALSE
-            \\      AND expires_at > NOW()
-            \\      AND EXISTS (SELECT 1 FROM student_exists)
-            \\    RETURNING uid
-            \\),
-            \\updated AS (
-            \\    UPDATE card_issuances AS c
-            \\    SET isu = $2,
-            \\        issued = FALSE,
-            \\        issued_at = NULL
-            \\    FROM claimed
-            \\    WHERE c.uid = claimed.uid
-            \\      AND c.isu IS NULL
-            \\      AND NOT EXISTS (
-            \\          SELECT 1 FROM card_issuances
-            \\          WHERE isu = $2 AND uid <> claimed.uid
+            \\      AND (
+            \\          EXISTS (SELECT 1 FROM created_card)
+            \\          OR EXISTS (SELECT 1 FROM same_card)
             \\      )
-            \\    RETURNING c.uid
-            \\),
-            \\inserted AS (
-            \\    INSERT INTO card_issuances (uid, isu, issued, issued_at)
-            \\    SELECT claimed.uid, $2, FALSE, NULL
-            \\    FROM claimed
-            \\    WHERE NOT EXISTS (
-            \\        SELECT 1 FROM card_issuances
-            \\        WHERE uid = claimed.uid
-            \\    )
-            \\      AND NOT EXISTS (
-            \\        SELECT 1 FROM card_issuances
-            \\        WHERE isu = $2
-            \\    )
-            \\    ON CONFLICT DO NOTHING
-            \\    RETURNING uid
+            \\    RETURNING token_hash
             \\)
             \\SELECT CASE
-            \\    WHEN NOT EXISTS (SELECT 1 FROM student_exists)
-            \\        THEN 'student_not_found'
-            \\    WHEN NOT EXISTS (SELECT 1 FROM claimed)
-            \\        THEN 'invalid_token'
-            \\    WHEN EXISTS (SELECT 1 FROM updated)
-            \\      OR EXISTS (SELECT 1 FROM inserted)
-            \\        THEN 'registered'
+            \\    WHEN NOT EXISTS (
+            \\        SELECT 1 FROM token_candidate
+            \\    ) THEN 'invalid_token'
             \\    WHEN EXISTS (
-            \\        SELECT 1
-            \\        FROM claimed
-            \\        JOIN card_issuances
-            \\          ON card_issuances.uid = claimed.uid
-            \\        WHERE card_issuances.isu = $2
-            \\    )
-            \\        THEN 'idempotent'
+            \\        SELECT 1 FROM created_card
+            \\    ) AND EXISTS (
+            \\        SELECT 1 FROM marked_token
+            \\    ) THEN 'registered'
+            \\    WHEN EXISTS (
+            \\        SELECT 1 FROM same_card
+            \\    ) AND EXISTS (
+            \\        SELECT 1 FROM marked_token
+            \\    ) THEN 'idempotent'
             \\    ELSE 'conflict'
             \\END;
         ;
 
         var result = try self.pool.query(
             query,
-            .{ token_hash, isu },
+            .{ token_hash, isu, full_name },
         );
         defer result.deinit();
 
@@ -622,8 +648,6 @@ pub const Database = struct {
                 .registered
             else if (std.mem.eql(u8, status, "idempotent"))
                 .idempotent
-            else if (std.mem.eql(u8, status, "student_not_found"))
-                .student_not_found
             else if (std.mem.eql(u8, status, "invalid_token"))
                 .invalid_token
             else
@@ -633,7 +657,6 @@ pub const Database = struct {
 
         return registration_status;
     }
-
 };
 
 /// Результат привязки UID к студенту.
