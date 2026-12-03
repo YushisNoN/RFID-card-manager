@@ -148,6 +148,16 @@ pub const Database = struct {
             \\);
         ;
 
+        const create_camera_state =
+            \\CREATE TABLE IF NOT EXISTS camera_state (
+            \\    id SMALLINT PRIMARY KEY CHECK (id = 1),
+            \\    observed_count INTEGER NOT NULL CHECK (observed_count >= 0),
+            \\    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            \\);
+        ;
+
+        
+
         // Миграция существующей БД: старые карты могли быть созданы без ИСУ.
         const add_isu_column =
             \\ALTER TABLE card_issuances
@@ -207,6 +217,7 @@ pub const Database = struct {
         _ = try self.pool.exec(create_cards, .{});
         _ = try self.pool.exec(add_isu_column, .{});
         _ = try self.pool.exec(create_isu_index, .{});
+        _ = try self.pool.exec(create_camera_state, .{});
 
         _ = try self.pool.exec(add_student_fk, .{});
         _ = try self.pool.exec(registration_tokens_query, .{});
@@ -447,6 +458,160 @@ pub const Database = struct {
         return stats;
     }
 
+    pub fn getCards(self: *Database, allocator: std.mem.Allocator) !*CardListResult {
+        const query =
+            \\SELECT
+            \\    c.uid,
+            \\    COALESCE(c.isu, ''),
+            \\    COALESCE(s.full_name, ''),
+            \\    CASE WHEN c.issued THEN 1::bigint ELSE 0::bigint END,
+            \\    COALESCE((EXTRACT(EPOCH FROM c.issued_at) * 1000)::bigint, 0)
+            \\FROM card_issuances c
+            \\LEFT JOIN students s ON s.isu = c.isu
+            \\WHERE c.isu IS NOT NULL
+            \\ORDER BY s.full_name ASC NULLS LAST, c.isu ASC, c.uid ASC
+            \\LIMIT 256;
+        ;
+
+        var result = try self.pool.query(query, .{});
+        defer result.deinit();
+
+        const list = try allocator.create(CardListResult);
+        errdefer allocator.destroy(list);
+        list.len = 0;
+
+        while (try result.next()) |row| {
+            if (list.len >= list.entries.len) break;
+
+            const uid = try row.get([]const u8, 0);
+            const isu = try row.get([]const u8, 1);
+            const full_name = try row.get([]const u8, 2);
+            const issued_int = try row.get(i64, 3);
+            const issued_at_ms = try row.get(i64, 4);
+
+            var entry: CardEntry = .{
+                .uid = undefined,
+                .uid_len = @min(uid.len, 64),
+                .isu = undefined,
+                .isu_len = @min(isu.len, 16),
+                .full_name = undefined,
+                .full_name_len = @min(full_name.len, 160),
+                .issued = issued_int != 0,
+                .issued_at_ms = issued_at_ms,
+            };
+
+            @memcpy(entry.uid[0..entry.uid_len], uid[0..entry.uid_len]);
+            @memcpy(entry.isu[0..entry.isu_len], isu[0..entry.isu_len]);
+            @memcpy(entry.full_name[0..entry.full_name_len], full_name[0..entry.full_name_len]);
+
+            list.entries[list.len] = entry;
+            list.len += 1;
+        }
+
+        try result.drain();
+        return list;
+    }
+
+    pub fn updateCard(
+        self: *Database,
+        old_uid: []const u8,
+        new_uid: []const u8,
+        new_isu: []const u8,
+        new_full_name: []const u8,
+    ) !UpdateCardResult {
+        const check_query =
+            \\SELECT CASE
+            \\    WHEN NOT EXISTS (SELECT 1 FROM card_issuances WHERE uid = $1)
+            \\        THEN 'not_found'
+            \\    WHEN EXISTS (SELECT 1 FROM card_issuances WHERE uid = $2 AND $2 <> $1)
+            \\      OR EXISTS (SELECT 1 FROM card_issuances WHERE isu = $3 AND uid <> $1)
+            \\        THEN 'conflict'
+            \\    ELSE 'ok'
+            \\END;
+        ;
+
+        {
+            var check_res = try self.pool.query(check_query, .{ old_uid, new_uid, new_isu });
+            defer check_res.deinit();
+
+            const row = (try check_res.next()) orelse return error.EmptyUpdateResult;
+            const status = try row.get([]const u8, 0);
+            const verdict: ?UpdateCardResult = if (std.mem.eql(u8, status, "not_found"))
+                .not_found
+            else if (std.mem.eql(u8, status, "conflict"))
+                .conflict
+            else
+                null;
+            try check_res.drain();
+
+            if (verdict) |v| return v;
+        }
+
+        // Сначала гарантируем наличие/актуализацию студента (из-за FK на students.isu)
+        const upsert_student =
+            \\INSERT INTO students (isu, full_name)
+            \\VALUES ($1, $2)
+            \\ON CONFLICT (isu) DO UPDATE
+            \\SET full_name = EXCLUDED.full_name;
+        ;
+        _ = try self.pool.exec(upsert_student, .{ new_isu, new_full_name });
+
+        const update_card_sql =
+            \\UPDATE card_issuances
+            \\SET uid = $2, isu = $3
+            \\WHERE uid = $1;
+        ;
+        _ = try self.pool.exec(update_card_sql, .{ old_uid, new_uid, new_isu });
+
+        // Если исправляли опечатку в UID — обновляем и историю событий для этой карты
+        if (!std.mem.eql(u8, old_uid, new_uid)) {
+            _ = try self.pool.exec(
+                "UPDATE rfid_events SET uid = $2 WHERE uid = $1;",
+                .{ old_uid, new_uid },
+            );
+        }
+
+        return .updated;
+    }
+
+    pub fn deleteCard(self: *Database, uid_hex: []const u8) !bool {
+        const delete_card_sql =
+            \\DELETE FROM card_issuances
+            \\WHERE uid = $1
+            \\RETURNING COALESCE(isu, '');
+        ;
+
+        var deleted_isu_buf: [16]u8 = undefined;
+        var deleted_isu_len: usize = 0;
+        var deleted = false;
+
+        {
+            var res = try self.pool.query(delete_card_sql, .{uid_hex});
+            defer res.deinit();
+
+            if (try res.next()) |row| {
+                const isu = try row.get([]const u8, 0);
+                deleted_isu_len = @min(isu.len, deleted_isu_buf.len);
+                @memcpy(deleted_isu_buf[0..deleted_isu_len], isu[0..deleted_isu_len]);
+                deleted = true;
+            }
+            try res.drain();
+        }
+
+        if (!deleted) return false;
+
+        if (deleted_isu_len > 0) {
+            const cleanup_student =
+                \\DELETE FROM students s
+                \\WHERE s.isu = $1
+                \\  AND NOT EXISTS (SELECT 1 FROM card_issuances c WHERE c.isu = $1);
+            ;
+            _ = try self.pool.exec(cleanup_student, .{deleted_isu_buf[0..deleted_isu_len]});
+        }
+
+        return true;
+    }
+
     /// Получает последние события работы с RFID-картами.
     ///
     /// Выполняет выборку последних 50 записей из rfid_events,
@@ -657,7 +822,28 @@ pub const Database = struct {
 
         return registration_status;
     }
+
+    /// Сохраняет последнее количество плат,
+    /// обнаруженное камерой.
+    pub fn updateCameraCount(
+        self: *Database,
+        count: u32,
+    ) !void {
+        const query =
+            \\INSERT INTO camera_state
+            \\    (id, observed_count, updated_at)
+            \\VALUES
+            \\    (1, $1, NOW())
+            \\ON CONFLICT (id)
+            \\DO UPDATE SET
+            \\    observed_count = EXCLUDED.observed_count,
+            \\    updated_at = NOW();
+        ;
+
+        _ = try self.pool.exec(query, .{count});
+    }
 };
+
 
 /// Результат привязки UID к студенту.
 pub const RegistrationResult = enum {
@@ -756,3 +942,25 @@ pub fn generateRegistrationToken(
 
     return std.fmt.bytesToHex(random_bytes, .lower);
 }
+
+pub const CardEntry = struct {
+    uid: [64]u8,
+    uid_len: usize,
+    isu: [16]u8,
+    isu_len: usize,
+    full_name: [160]u8,
+    full_name_len: usize,
+    issued: bool,
+    issued_at_ms: i64,
+};
+
+pub const CardListResult = struct {
+    entries: [256]CardEntry,
+    len: usize,
+};
+
+pub const UpdateCardResult = enum {
+    updated,
+    not_found,
+    conflict,
+};
