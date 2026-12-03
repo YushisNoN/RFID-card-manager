@@ -34,7 +34,8 @@ const std = @import("std");
 const net = std.Io.net;
 
 const RFID = @import("models/rfid.zig");
-const Database = @import("database/db.zig").Database;
+const db_mod = @import("database/db.zig");
+const Database = db_mod.Database;
 
 /// Запускает HTTP-сервер приложения.
 ///
@@ -412,26 +413,97 @@ fn handleConnection(
     };
 
     // Формируем JSON-ответ
-    var resp_buf: [256]u8 = undefined;
+    // Если карта зарегистрирована
+    if (check_res) |res| {
+        var resp_buf: [256]u8 = undefined;
+
+        const resp_json = try std.fmt.bufPrint(
+            &resp_buf,
+            "{{\"allowed\":{s},\"status\":\"{s}\",\"message\":\"{s}\"}}",
+            .{
+                if (res.allowed) "true" else "false",
+                res.status,
+                res.message,
+            },
+        );
+
+        const http_status: u16 = if (res.allowed)
+            200
+        else
+            409;
+
+        try sendResponse(
+            &writer.interface,
+            http_status,
+            resp_json,
+        );
+
+        return;
+    }
+
+    // Карта неизвестна — создаём ссылку регистрации
+
+    const token = db_mod.generateRegistrationToken(io) catch |err| {
+        std.debug.print("Token generation error: {}\n", .{err});
+
+        try sendResponse(
+            &writer.interface,
+            500,
+            "{\"error\":\"Token generation failed\"}",
+        );
+
+        return;
+    };
+
+    // Хешируем токен
+    var hash_bytes: [32]u8 = undefined;
+
+    std.crypto.hash.sha2.Sha256.hash(
+        &token,
+        &hash_bytes,
+        .{},
+    );
+
+    // Переводим хеш в HEX
+    const token_hash = std.fmt.bytesToHex(
+        hash_bytes,
+        .lower,
+    );
+
+    // Сохраняем токен и UID в БД
+    db.saveRegistrationToken(
+        &token_hash,
+        uid_hex,
+    ) catch |err| {
+        std.debug.print("Token save error: {}\n", .{err});
+
+        try sendResponse(
+            &writer.interface,
+            500,
+            "{\"error\":\"Failed to create registration\"}",
+        );
+
+        return;
+    };
+
+    // URL нужно заменить на адрес своего сервера
+    const registration_base_url =
+        "http://91.92.43.183/card-registration?token=";
+
+    var resp_buf: [512]u8 = undefined;
 
     const resp_json = try std.fmt.bufPrint(
         &resp_buf,
-        "{{\"allowed\":{s},\"status\":\"{s}\",\"message\":\"{s}\"}}",
+        "{{\"allowed\":false,\"status\":\"registration_required\",\"registration_url\":\"{s}{s}\"}}",
         .{
-            if (check_res.allowed) "true" else "false",
-            check_res.status,
-            check_res.message,
+            registration_base_url,
+            token,
         },
     );
 
-    const http_status: u16 = if (check_res.allowed)
-        200
-    else
-        409;
-
     try sendResponse(
         &writer.interface,
-        http_status,
+        404,
         resp_json,
     );
 }

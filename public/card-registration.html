@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+    <title>Регистрация карты</title>
+
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <main class="registration-page">
+        <section class="registration-card">
+            <header class="registration-header">
+                <div class="registration-icon">RFID</div>
+
+                <h1>Регистрация карты</h1>
+
+                <p>
+                    Заполните данные, чтобы привязать
+                    RFID-карту к вашему студенту.
+                </p>
+            </header>
+
+            <form id="registration-form">
+                <div class="form-group">
+                    <label for="isu">ISU ID</label>
+
+                    <input
+                        type="text"
+                        id="isu"
+                        name="isu"
+                        placeholder="Введите ваш ISU ID"
+                        inputmode="numeric"
+                        autocomplete="off"
+                        required
+                        maxlength="20"
+                    >
+                </div>
+
+                <div class="form-group">
+                    <label for="full-name">ФИО</label>
+
+                    <input
+                        type="text"
+                        id="full-name"
+                        name="full_name"
+                        placeholder="Иванов Иван Иванович"
+                        autocomplete="name"
+                        required
+                        maxlength="150"
+                    >
+                </div>
+
+                <div id="form-message" class="form-message hidden"></div>
+
+                <button
+                    type="submit"
+                    id="submit-button"
+                    class="registration-button"
+                >
+                    Зарегистрировать карту
+                </button>
+            </form>
+
+            <footer class="registration-footer">
+                <span>RFID Card Manager</span>
+                <span>Регистрация карты доступа</span>
+            </footer>
+        </section>
+    </main>
+
+    <script src="registration.js"></script>
+</body>
+</html>

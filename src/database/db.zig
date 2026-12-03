@@ -139,6 +139,15 @@ pub const Database = struct {
             \\);
         ;
 
+        const registration_tokens_query =
+            \\CREATE TABLE IF NOT EXISTS registration_tokens (
+            \\    token_hash VARCHAR(64) PRIMARY KEY,
+            \\    uid VARCHAR(64) NOT NULL,
+            \\    expires_at TIMESTAMPTZ NOT NULL,
+            \\    used BOOLEAN NOT NULL DEFAULT FALSE
+            \\);
+        ;
+
         const create_index_created =
             \\CREATE INDEX IF NOT EXISTS idx_rfid_events_created
             \\ON rfid_events(created_at);
@@ -150,6 +159,7 @@ pub const Database = struct {
         ;
 
         _ = try self.pool.exec(create_cards, .{});
+        _ = try self.pool.exec(registration_tokens_query, .{});
         _ = try self.pool.exec(create_events, .{});
         _ = try self.pool.exec(create_index_created, .{});
         _ = try self.pool.exec(create_index_uid, .{});
@@ -194,18 +204,17 @@ pub const Database = struct {
     pub fn checkAndProcessCard(
         self: *Database,
         uid_hex: []const u8,
-    ) !CardResult {
+    ) !?CardResult {
         const query =
             \\WITH changed AS (
-            \\    INSERT INTO card_issuances (uid, issued, issued_at)
-            \\    VALUES ($1, TRUE, NOW())
-            \\    ON CONFLICT (uid)
-            \\    DO UPDATE SET
-            \\        issued = NOT card_issuances.issued,
+            \\    UPDATE card_issuances
+            \\    SET
+            \\        issued = NOT issued,
             \\        issued_at = CASE
-            \\            WHEN card_issuances.issued = FALSE THEN NOW()
+            \\            WHEN issued = FALSE THEN NOW()
             \\            ELSE NULL
             \\        END
+            \\   WHERE uid = $1
             \\    RETURNING uid, issued
             \\),
             \\logged_event AS (
@@ -219,16 +228,15 @@ pub const Database = struct {
             \\    FROM changed
             \\    RETURNING event_type
             \\)
-            \\SELECT event_type FROM logged_event;
+            \\SELECT event_type FROM logged_event
         ;
 
         var result = try self.pool.query(query, .{uid_hex});
         defer result.deinit();
 
         const row = (try result.next()) orelse {
-            return error.EmptyQueryResult;
+            return null;
         };
-
         const event_type = try row.get([]const u8, 0);
 
         const taken = std.mem.eql(
@@ -419,6 +427,23 @@ pub const Database = struct {
 
         return history;
     }
+    pub fn saveRegistrationToken(
+        self: *Database,
+        token_hash: []const u8,
+        uid_hex: []const u8,
+    ) !void {
+        const query =
+            \\INSERT INTO registration_tokens
+            \\    (token_hash, uid, expires_at)
+            \\VALUES
+            \\    ($1, $2, NOW() + INTERVAL '10 minutes');
+        ;
+
+        _ = try self.pool.exec(
+            query,
+            .{ token_hash, uid_hex },
+        );
+    }
 };
 
 /// Результат обработки RFID-карты.
@@ -500,3 +525,13 @@ pub const HistoryResult = struct {
     entries: [50]HistoryEntry,
     len: usize,
 };
+
+pub fn generateRegistrationToken(
+    io: std.Io,
+) ![64]u8 {
+    var random_bytes: [32]u8 = undefined;
+
+    try io.randomSecure(&random_bytes);
+
+    return std.fmt.bytesToHex(random_bytes, .lower);
+}
