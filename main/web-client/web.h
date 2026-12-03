@@ -25,6 +25,20 @@
 #include "freertos/event_groups.h"
 
 /**
+ * @brief Действие, которое сервер выполнил с картой (поле "status" ответа).
+ */
+typedef enum {
+    /** Статус не передан или не распознан: показывается общее «Успешно». */
+    CARD_ACTION_UNKNOWN = 0,
+
+    /** "issued" — плата выдана: «Можете забирать плату». */
+    CARD_ACTION_ISSUED,
+
+    /** "returned" — плата возвращена: «Спасибо, что вернули». */
+    CARD_ACTION_RETURNED
+} CardAction;
+
+/**
  * @brief Отправляет UID RFID-карты на сервер для проверки.
  *
  * @details
@@ -36,20 +50,40 @@
  * В текущей реализации успешным считается только HTTP-ответ со
  * статусом 200. Любой другой HTTP-статус трактуется как отказ.
  *
- * @param[in] uid Структура RFIDCard с длиной UID и байтами идентификатора.
+ * @param[in]  uid    Структура RFIDCard с длиной UID и байтами идентификатора.
+ * @param[out] action Что сделал сервер (выдача или возврат), разбирается из
+ *                    поля "status" тела ответа HTTP 200. Может быть NULL.
  *
  * @retval ESP_OK Запрос выполнен, сервер вернул HTTP 200.
+ * @retval ESP_ERR_NOT_FOUND Сервер ответил, что UID карты нет в базе.
  * @retval ESP_ERR_INVALID_ARG Передан UID нулевой длины или длиной больше
  *         размера массива uid.bytes.
  * @retval ESP_ERR_TIMEOUT ESP32 не подключилась к Wi-Fi за пять секунд.
  * @retval ESP_ERR_INVALID_SIZE Не удалось сформировать JSON в выделенном буфере.
  * @retval ESP_FAIL Не удалось создать HTTP-клиент или получить ожидаемые данные.
  * @retval Другой esp_err_t Код ошибки HTTP-клиента.
- *
- * @note Функция не разбирает JSON-тело ответа сервера: решение принимается
- *       только по HTTP-статусу.
  */
-esp_err_t sendRequest(RFIDCard uid);
+esp_err_t sendRequest(RFIDCard uid, CardAction *action);
+
+/**
+ * @brief Регистрирует неизвестную карту: отправляет UID и ИСУ студента.
+ *
+ * @details
+ * POST на endpoint /api/cards/new с JSON вида
+ * {"size":4,"bytes":[4,123,22,89],"isu":"123456"}. ИСУ передаётся строкой
+ * из шести цифр.
+ *
+ * @param[in]  uid    UID карты.
+ * @param[in]  isu    Строка ровно из 6 цифр.
+ * @param[out] action Что сделал сервер, из поля "status" ответа. Может быть NULL.
+ *
+ * @retval ESP_OK Сервер вернул HTTP 2xx.
+ * @retval ESP_ERR_INVALID_ARG UID недопустимой длины или ИСУ не из 6 цифр.
+ * @retval ESP_ERR_TIMEOUT ESP32 не подключилась к Wi-Fi за пять секунд.
+ * @retval ESP_FAIL Сервер вернул статус не 2xx.
+ * @retval Другой esp_err_t Код ошибки HTTP-клиента.
+ */
+esp_err_t sendNewCard(RFIDCard uid, const char *isu, CardAction *action);
 
 /**
  * @brief Инициализирует Wi-Fi в режимах точки доступа и станции.
@@ -70,6 +104,5 @@ esp_err_t sendRequest(RFIDCard uid);
  *          пароли внешних сетей в исходном коде.
  */
 void wifi_init_sta(void);
-
 
 #endif

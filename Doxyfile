@@ -1,0 +1,36 @@
+DOXYFILE_ENCODING      = UTF-8
+PROJECT_NAME           = "RFID Card Manager - ESP32 Firmware"
+PROJECT_BRIEF          = "Документация исходного кода прошивки ESP32"
+OUTPUT_LANGUAGE        = Russian
+
+# Входные файлы
+INPUT                  = main README.md
+INPUT_ENCODING         = UTF-8
+FILE_PATTERNS          = *.c *.h *.md
+RECURSIVE              = YES
+EXCLUDE_PATTERNS       = */build/* */managed_components/* */rfid_font_18.c
+USE_MDFILE_AS_MAINPAGE = README.md
+
+# Обработка исходного кода C
+OPTIMIZE_OUTPUT_FOR_C  = YES
+EXTRACT_ALL            = YES
+EXTRACT_STATIC         = YES
+ENABLE_PREPROCESSING   = YES
+MACRO_EXPANSION        = NO
+SEARCH_INCLUDES        = NO
+
+# HTML-документация
+OUTPUT_DIRECTORY       = docs/doxygen
+GENERATE_HTML          = YES
+HTML_OUTPUT            = html
+GENERATE_TREEVIEW      = YES
+SOURCE_BROWSER         = YES
+GENERATE_LATEX         = NO
+GENERATE_XML           = NO
+
+# Диагностика
+WARNINGS               = YES
+WARN_IF_DOC_ERROR      = YES
+WARN_NO_PARAMDOC       = YES
+WARN_LOGFILE           = docs/doxygen/doxygen-warnings.log
+QUIET                  = NO
