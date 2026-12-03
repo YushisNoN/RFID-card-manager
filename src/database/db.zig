@@ -13,11 +13,11 @@
 //!
 //! ## Структура базы данных
 //!
-//! Модуль использует две основные таблицы:
+//! Модуль использует три таблицы:
 //!
-//! - card_issuances — хранение информации о выданных картах
-//!   и их текущем состоянии.
-//! - rfid_events — журнал событий получения и возврата карт.
+//! - students — список ИСУ, которым разрешена регистрация карт.
+//! - card_issuances — связь UID с ИСУ и текущее состояние платы.
+//! - rfid_events — история выдачи и возврата карт.
 //!
 //! ## Зависимости
 //!
@@ -97,10 +97,14 @@ pub const Database = struct {
     ///
     /// Создаваемые таблицы:
     ///
+    /// students:
+    ///     isu — уникальный шестизначный ИСУ студента.
+    ///
     /// card_issuances:
     ///     uid — уникальный идентификатор RFID-карты.
-    ///     issued — текущее состояние карты.
-    ///     issued_at — время последней выдачи карты.
+    ///     isu — ИСУ владельца карты.
+    ///     issued — текущее состояние платы.
+    ///     issued_at — время последней выдачи.
     ///
     /// rfid_events:
     ///     id — уникальный идентификатор события.
@@ -122,12 +126,46 @@ pub const Database = struct {
     /// Important:
     ///     Метод вызывается автоматически при инициализации Database.
     fn ensureTableExists(self: *Database) !void {
+        const create_students =
+            \\CREATE TABLE IF NOT EXISTS students (
+            \\    isu VARCHAR(6) PRIMARY KEY CHECK (isu ~ '^[0-9]{6}$'),
+            \\    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            \\);
+        ;
+
         const create_cards =
             \\CREATE TABLE IF NOT EXISTS card_issuances (
             \\    uid VARCHAR(64) PRIMARY KEY,
+            \\    isu VARCHAR(6),
             \\    issued BOOLEAN NOT NULL DEFAULT FALSE,
             \\    issued_at TIMESTAMPTZ
             \\);
+        ;
+
+        // Миграция существующей БД: старые карты могли быть созданы без ИСУ.
+        const add_isu_column =
+            \\ALTER TABLE card_issuances
+            \\ADD COLUMN IF NOT EXISTS isu VARCHAR(6);
+        ;
+
+        const create_isu_index =
+            \\CREATE UNIQUE INDEX IF NOT EXISTS idx_card_issuances_isu
+            \\ON card_issuances(isu)
+            \\WHERE isu IS NOT NULL;
+        ;
+
+        const add_student_fk =
+            \\DO $$
+            \\BEGIN
+            \\    IF NOT EXISTS (
+            \\        SELECT 1 FROM pg_constraint
+            \\        WHERE conname = 'fk_card_issuances_student'
+            \\    ) THEN
+            \\        ALTER TABLE card_issuances
+            \\        ADD CONSTRAINT fk_card_issuances_student
+            \\        FOREIGN KEY (isu) REFERENCES students(isu);
+            \\    END IF;
+            \\END $$;
         ;
 
         const create_events =
@@ -158,7 +196,11 @@ pub const Database = struct {
             \\ON rfid_events(uid);
         ;
 
+        _ = try self.pool.exec(create_students, .{});
         _ = try self.pool.exec(create_cards, .{});
+        _ = try self.pool.exec(add_isu_column, .{});
+        _ = try self.pool.exec(create_isu_index, .{});
+        _ = try self.pool.exec(add_student_fk, .{});
         _ = try self.pool.exec(registration_tokens_query, .{});
         _ = try self.pool.exec(create_events, .{});
         _ = try self.pool.exec(create_index_created, .{});
@@ -172,13 +214,12 @@ pub const Database = struct {
     /// в таблице rfid_events.
     ///
     /// Алгоритм работы:
-    /// 1. Если карта отсутствует в card_issuances,
-    ///    создаётся новая запись со статусом issued = TRUE.
-    /// 2. Если карта уже существует, её состояние инвертируется.
-    /// 3. При выдаче карты устанавливается issued_at = NOW().
-    /// 4. При возврате карты значение issued_at сбрасывается в NULL.
-    /// 5. В rfid_events добавляется соответствующее событие.
-    /// 6. Возвращается результат выполненной операции.
+    /// 1. Ищется UID, уже связанный с существующим ИСУ.
+    /// 2. Неизвестный или ещё не привязанный UID не изменяет БД.
+    /// 3. Для известной карты состояние issued переключается.
+    /// 4. При выдаче устанавливается issued_at = NOW().
+    /// 5. При возврате issued_at сбрасывается в NULL.
+    /// 6. В rfid_events добавляется соответствующее событие.
     ///
     /// Типы событий:
     ///     board_taken — карта выдана.
@@ -189,10 +230,10 @@ pub const Database = struct {
     ///     uid_hex: UID RFID-карты в шестнадцатеричном формате.
     ///
     /// Returns:
-    ///     CardResult, содержащий:
-    ///     - allowed — результат разрешения операции.
-    ///     - status — тип выполненной операции.
-    ///     - message — сообщение для пользователя.
+    ///     null для неизвестной карты или CardResult, содержащий:
+    ///     - allowed — признак успешной обработки.
+    ///     - status — issued или returned.
+    ///     - message — внутреннее сообщение результата.
     ///
     /// Errors:
     ///     Ошибки выполнения SQL-запроса.
@@ -205,26 +246,21 @@ pub const Database = struct {
         self: *Database,
         uid_hex: []const u8,
     ) !?CardResult {
+        // Обрабатываем только уже зарегистрированные карты.
+        // Неизвестный UID не создаёт запись и не меняет состояние.
         const query =
             \\WITH changed AS (
             \\    UPDATE card_issuances
             \\    SET
             \\        issued = NOT issued,
-            \\        issued_at = CASE
-            \\            WHEN issued = FALSE THEN NOW()
-            \\            ELSE NULL
-            \\        END
-            \\   WHERE uid = $1
+            \\        issued_at = CASE WHEN issued = FALSE THEN NOW() ELSE NULL END
+            \\    WHERE uid = $1 AND isu IS NOT NULL
             \\    RETURNING uid, issued
             \\),
             \\logged_event AS (
             \\    INSERT INTO rfid_events (uid, event_type)
-            \\    SELECT
-            \\        uid,
-            \\        CASE
-            \\            WHEN issued THEN 'board_taken'
-            \\            ELSE 'board_returned'
-            \\        END
+            \\    SELECT uid,
+            \\        CASE WHEN issued THEN 'board_taken' ELSE 'board_returned' END
             \\    FROM changed
             \\    RETURNING event_type
             \\)
@@ -238,28 +274,86 @@ pub const Database = struct {
             return null;
         };
         const event_type = try row.get([]const u8, 0);
-
-        const taken = std.mem.eql(
-            u8,
-            event_type,
-            "board_taken",
-        );
-
+        const taken = std.mem.eql(u8, event_type, "board_taken");
         try result.drain();
-
-        if (taken) {
-            return .{
-                .allowed = true,
-                .status = "board_taken",
-                .message = "Плата успешно взята",
-            };
-        }
 
         return .{
             .allowed = true,
-            .status = "board_returned",
-            .message = "Плата успешно сдана",
+            .status = if (taken) "issued" else "returned",
+            .message = if (taken) "Плата успешно взята" else "Плата успешно сдана",
         };
+    }
+
+    pub const TokenRegistrationResult = enum {
+        registered,
+        idempotent,
+        student_not_found,
+        invalid_token,
+        conflict,
+    };
+
+    /// Привязывает UID к существующему студенту.
+    /// Повторная отправка той же пары UID/ИСУ идемпотентна.
+    pub fn registerCard(
+        self: *Database,
+        uid_hex: []const u8,
+        isu: []const u8,
+    ) !RegistrationResult {
+        const query =
+            \\WITH student_exists AS MATERIALIZED (
+            \\    SELECT isu FROM students WHERE isu = $2
+            \\),
+            \\existing_uid AS MATERIALIZED (
+            \\    SELECT uid, isu FROM card_issuances WHERE uid = $1
+            \\),
+            \\existing_student AS MATERIALIZED (
+            \\    SELECT uid FROM card_issuances WHERE isu = $2
+            \\),
+            \\updated AS (
+            \\    UPDATE card_issuances
+            \\    SET isu = $2, issued = FALSE, issued_at = NULL
+            \\    WHERE uid = $1
+            \\      AND isu IS NULL
+            \\      AND EXISTS (SELECT 1 FROM student_exists)
+            \\      AND NOT EXISTS (SELECT 1 FROM existing_student)
+            \\    RETURNING uid
+            \\),
+            \\inserted AS (
+            \\    INSERT INTO card_issuances (uid, isu, issued, issued_at)
+            \\    SELECT $1, $2, FALSE, NULL
+            \\    WHERE EXISTS (SELECT 1 FROM student_exists)
+            \\      AND NOT EXISTS (SELECT 1 FROM existing_uid)
+            \\      AND NOT EXISTS (SELECT 1 FROM existing_student)
+            \\    ON CONFLICT DO NOTHING
+            \\    RETURNING uid
+            \\)
+            \\SELECT CASE
+            \\    WHEN NOT EXISTS (SELECT 1 FROM student_exists) THEN 'student_not_found'
+            \\    WHEN EXISTS (SELECT 1 FROM updated) OR EXISTS (SELECT 1 FROM inserted)
+            \\        THEN 'registered'
+            \\    WHEN EXISTS (
+            \\        SELECT 1 FROM card_issuances WHERE uid = $1 AND isu = $2
+            \\    ) THEN 'idempotent'
+            \\    ELSE 'conflict'
+            \\END;
+        ;
+
+        var result = try self.pool.query(query, .{ uid_hex, isu });
+        defer result.deinit();
+
+        const row = (try result.next()) orelse return error.EmptyRegistrationResult;
+        const status = try row.get([]const u8, 0);
+        const registration_status: RegistrationResult = if (std.mem.eql(u8, status, "registered"))
+            .registered
+        else if (std.mem.eql(u8, status, "idempotent"))
+            .idempotent
+        else if (std.mem.eql(u8, status, "student_not_found"))
+            .student_not_found
+        else
+            .conflict;
+
+        try result.drain();
+        return registration_status;
     }
 
     /// Получает общую статистику работы системы.
@@ -293,9 +387,9 @@ pub const Database = struct {
     pub fn getStats(self: *Database) !DatabaseStats {
         const query =
             \\SELECT
-            \\    (SELECT COUNT(*) FROM card_issuances),
-            \\    (SELECT COUNT(*) FROM card_issuances WHERE issued = TRUE),
-            \\    (SELECT COUNT(*) FROM card_issuances WHERE issued = FALSE),
+            \\    (SELECT COUNT(*) FROM card_issuances WHERE isu IS NOT NULL),
+            \\    (SELECT COUNT(*) FROM card_issuances WHERE isu IS NOT NULL AND issued = TRUE),
+            \\    (SELECT COUNT(*) FROM card_issuances WHERE isu IS NOT NULL AND issued = FALSE),
             \\    (SELECT COUNT(*) FROM rfid_events),
             \\    (SELECT COUNT(*) FROM rfid_events
             \\        WHERE event_type = 'board_taken'),
@@ -444,6 +538,110 @@ pub const Database = struct {
             .{ token_hash, uid_hex },
         );
     }
+
+    pub fn registerCardByToken(
+        self: *Database,
+        token_hash: []const u8,
+        isu: []const u8,
+    ) !TokenRegistrationResult {
+        const query =
+            \\WITH student_exists AS MATERIALIZED (
+            \\    SELECT isu FROM students WHERE isu = $2
+            \\),
+            \\claimed AS (
+            \\    UPDATE registration_tokens
+            \\    SET used = TRUE
+            \\    WHERE token_hash = $1
+            \\      AND used = FALSE
+            \\      AND expires_at > NOW()
+            \\      AND EXISTS (SELECT 1 FROM student_exists)
+            \\    RETURNING uid
+            \\),
+            \\updated AS (
+            \\    UPDATE card_issuances AS c
+            \\    SET isu = $2,
+            \\        issued = FALSE,
+            \\        issued_at = NULL
+            \\    FROM claimed
+            \\    WHERE c.uid = claimed.uid
+            \\      AND c.isu IS NULL
+            \\      AND NOT EXISTS (
+            \\          SELECT 1 FROM card_issuances
+            \\          WHERE isu = $2 AND uid <> claimed.uid
+            \\      )
+            \\    RETURNING c.uid
+            \\),
+            \\inserted AS (
+            \\    INSERT INTO card_issuances (uid, isu, issued, issued_at)
+            \\    SELECT claimed.uid, $2, FALSE, NULL
+            \\    FROM claimed
+            \\    WHERE NOT EXISTS (
+            \\        SELECT 1 FROM card_issuances
+            \\        WHERE uid = claimed.uid
+            \\    )
+            \\      AND NOT EXISTS (
+            \\        SELECT 1 FROM card_issuances
+            \\        WHERE isu = $2
+            \\    )
+            \\    ON CONFLICT DO NOTHING
+            \\    RETURNING uid
+            \\)
+            \\SELECT CASE
+            \\    WHEN NOT EXISTS (SELECT 1 FROM student_exists)
+            \\        THEN 'student_not_found'
+            \\    WHEN NOT EXISTS (SELECT 1 FROM claimed)
+            \\        THEN 'invalid_token'
+            \\    WHEN EXISTS (SELECT 1 FROM updated)
+            \\      OR EXISTS (SELECT 1 FROM inserted)
+            \\        THEN 'registered'
+            \\    WHEN EXISTS (
+            \\        SELECT 1
+            \\        FROM claimed
+            \\        JOIN card_issuances
+            \\          ON card_issuances.uid = claimed.uid
+            \\        WHERE card_issuances.isu = $2
+            \\    )
+            \\        THEN 'idempotent'
+            \\    ELSE 'conflict'
+            \\END;
+        ;
+
+        var result = try self.pool.query(
+            query,
+            .{ token_hash, isu },
+        );
+        defer result.deinit();
+
+        const row = (try result.next()) orelse
+            return error.EmptyRegistrationResult;
+
+        const status = try row.get([]const u8, 0);
+
+        const registration_status: TokenRegistrationResult =
+            if (std.mem.eql(u8, status, "registered"))
+                .registered
+            else if (std.mem.eql(u8, status, "idempotent"))
+                .idempotent
+            else if (std.mem.eql(u8, status, "student_not_found"))
+                .student_not_found
+            else if (std.mem.eql(u8, status, "invalid_token"))
+                .invalid_token
+            else
+                .conflict;
+
+        try result.drain();
+
+        return registration_status;
+    }
+
+};
+
+/// Результат привязки UID к студенту.
+pub const RegistrationResult = enum {
+    registered,
+    idempotent,
+    student_not_found,
+    conflict,
 };
 
 /// Результат обработки RFID-карты.
@@ -453,14 +651,14 @@ pub const Database = struct {
 ///
 /// Поля:
 ///     allowed: Признак разрешения операции.
-///     status: Строковый идентификатор результата.
+///     status: issued или returned.
 ///     message: Текстовое сообщение для пользователя.
 pub const CardResult = struct {
     /// Признак успешного выполнения операции.
     allowed: bool,
 
     /// Идентификатор выполненного события.
-    /// Возможные значения: board_taken, board_returned.
+    /// Возможные значения: issued, returned.
     status: []const u8,
 
     /// Текстовое описание результата операции.

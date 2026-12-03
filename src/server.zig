@@ -16,6 +16,8 @@
 //! - GET /api/stats — получение статистики системы.
 //! - GET /api/history — получение истории операций.
 //! - POST /api/checkUID — проверка RFID-карты.
+//! - POST /api/cards/new — регистрация карты по ИСУ.
+//! - POST /api/register-card — регистрация карты по одноразовому токену.
 //! - GET /* — получение статических файлов из директории public.
 //!
 //! ## Зависимости
@@ -96,8 +98,8 @@ pub fn start(
 ///     db: Указатель на подключение к PostgreSQL.
 ///
 /// Errors:
-///     Ошибки accept логируются, после чего цикл продолжается.
-///     Ошибки самой функции не прекращают работу цикла.
+///     Сетевые ошибки отдельных подключений не записываются в логи;
+///     цикл продолжает принимать следующие подключения.
 fn mainloop(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -105,14 +107,13 @@ fn mainloop(
     db: *Database,
 ) !void {
     while (true) {
-        const conn = net_server.accept(io) catch |err| {
-            std.debug.print("Accept error: {}\n", .{err});
+        const conn = net_server.accept(io) catch {
+            // Не записываем сетевые ошибки/попытки подключения в access-логи.
             continue;
         };
 
-        handleConnection(io, allocator, conn, db) catch |err| {
-            std.debug.print("Connection error: {}\n", .{err});
-        };
+        // Ошибки некорректных/оборванных клиентских запросов не логируются.
+        handleConnection(io, allocator, conn, db) catch {};
     }
 }
 
@@ -124,19 +125,13 @@ fn mainloop(
 ///
 /// Поддерживает следующие операции:
 /// - Раздача статических файлов из public.
-/// - Получение статистики системы.
-/// - Получение истории операций.
+/// - Получение статистики и истории.
 /// - Проверка UID RFID-карты.
+/// - Регистрация UID по ИСУ студента.
 ///
-/// Для POST /api/checkUID выполняет:
-/// 1. Проверку метода и маршрута.
-/// 2. Проверку Content-Length.
-/// 3. Чтение тела запроса.
-/// 4. Разбор JSON в RFIDCardRequest.
-/// 5. Проверку размера UID.
-/// 6. Преобразование UID в HEX-строку.
-/// 7. Проверку карты через PostgreSQL.
-/// 8. Формирование HTTP-ответа.
+/// Для RFID POST-маршрутов выполняет проверку заголовков и JSON,
+/// валидацию UID, затем проверяет карту или регистрирует её по ИСУ.
+/// Содержимое запросов и UID в логи не выводятся.
 ///
 /// Parameters:
 ///     io: Интерфейс ввода-вывода Zig.
@@ -166,79 +161,83 @@ fn handleConnection(
 
     var read_buf: [8192]u8 = undefined;
     var reader = conn.reader(io, &read_buf);
-
     var write_buf: [4096]u8 = undefined;
     var writer = conn.writer(io, &write_buf);
 
-    // Читаем первую строку HTTP-запроса
     const request_line = try reader.interface.takeDelimiterInclusive('\n');
     const request = std.mem.trimEnd(u8, request_line, "\r\n");
-    const is_post = std.mem.startsWith(u8, request, "POST ");
-    const has_endpoint = std.mem.indexOf(u8, request, "/api/checkUID") != null;
 
-    // Читаем HTTP-заголовки
+    const is_get_stats = std.mem.startsWith(u8, request, "GET /api/stats ");
+    const is_get_history =
+        std.mem.startsWith(u8, request, "GET /api/history ") or
+        std.mem.startsWith(u8, request, "GET /api/history?");
+    const is_check_uid = std.mem.startsWith(u8, request, "POST /api/checkUID ");
+    const is_register_card = std.mem.startsWith(u8, request, "POST /api/cards/new ");
+
+    const is_register_by_token =
+        std.mem.startsWith(u8, request, "POST /api/register-card ");
+
     var content_len: usize = 0;
     var has_content_length = false;
+    var has_json_content_type = false;
 
     while (true) {
-        const header_line = reader.interface.takeDelimiterInclusive('\n') catch |err| {
-            std.debug.print("Header read error: {}\n", .{err});
-            return;
-        };
-
+        const header_line = try reader.interface.takeDelimiterInclusive('\n');
         const header = std.mem.trim(u8, header_line, " \t\r\n");
-
-        if (header.len == 0) {
-            break;
-        }
-
-        std.debug.print("HTTP Header: [{s}]\n", .{header});
+        if (header.len == 0) break;
 
         const colon = std.mem.indexOfScalar(u8, header, ':') orelse continue;
-
         const name = std.mem.trim(u8, header[0..colon], " \t");
         const value = std.mem.trim(u8, header[colon + 1 ..], " \t");
 
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) {
             content_len = std.fmt.parseInt(usize, value, 10) catch {
-                std.debug.print("Invalid Content-Length: {s}\n", .{value});
+                try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid Content-Length\"}");
                 return;
             };
-
             has_content_length = true;
+        } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
+            const semicolon = std.mem.indexOfScalar(u8, value, ';') orelse value.len;
+            const media_type = std.mem.trim(u8, value[0..semicolon], " \t");
+            has_json_content_type = std.ascii.eqlIgnoreCase(media_type, "application/json");
         }
     }
 
-    std.debug.print(
-        "Content-Length parsed: {d}, found: {}\n",
-        .{ content_len, has_content_length },
-    );
-    std.debug.print(
-        "\nHTTP request: {s}\nContent-Length: {d}\n",
-        .{ request, content_len },
-    );
+    if (is_get_stats) {
+        try sendStatsResponse(&writer.interface, db);
+        return;
+    }
+    if (is_get_history) {
+        try sendHistoryResponse(&writer.interface, db);
+        return;
+    }
 
-    // Раздача статики из ./public
-    if (std.mem.startsWith(u8, request, "GET ") and !std.mem.startsWith(u8, request, "GET /api/")) {
-        // Извлекаем путь между "GET " и " HTTP/1.1"
+    // Статические файлы панели. Неизвестные /api/* не ищутся в public.
+    if (std.mem.startsWith(u8, request, "GET ") and
+        !std.mem.startsWith(u8, request, "GET /api/"))
+    {
         const after_method = request[4..];
         const space_idx = std.mem.indexOfScalar(u8, after_method, ' ') orelse after_method.len;
         var path = after_method[0..space_idx];
-
-        if (std.mem.indexOfScalar(u8, path, '?')) |q_idx| {
-            path = path[0..q_idx];
-        }
-
+        if (std.mem.indexOfScalar(u8, path, '?')) |q_idx| path = path[0..q_idx];
         if (std.mem.indexOf(u8, path, "..") != null) {
             try sendResponse(&writer.interface, 403, "{\"error\":\"Forbidden\"}");
             return;
         }
 
-        const file_path = if (std.mem.eql(u8, path, "/"))
+        const is_root = std.mem.eql(u8, path, "/");
+        const is_registration_page =
+            std.mem.eql(u8, path, "/card-registration");
+
+        const file_path = if (is_root)
             "public/index.html"
+        else if (is_registration_page)
+            "public/card-registration.html"
         else
             try std.fmt.allocPrint(allocator, "public{s}", .{path});
-        defer if (!std.mem.eql(u8, path, "/")) allocator.free(file_path);
+
+        defer if (!is_root and !is_registration_page)
+            allocator.free(file_path);
 
         const content = std.Io.Dir.cwd().readFileAlloc(
             io,
@@ -272,42 +271,7 @@ fn handleConnection(
         return;
     }
 
-    // GET /api/stats
-    if (std.mem.startsWith(u8, request, "GET /api/stats ")) {
-        try sendStatsResponse(&writer.interface, db);
-        return;
-    }
-
-    // GET /api/history
-    const is_get_history =
-        std.mem.startsWith(u8, request, "GET /api/history ") or
-        std.mem.startsWith(u8, request, "GET /api/history?");
-
-    if (is_get_history) {
-        try sendHistoryResponse(&writer.interface, db);
-        return;
-    }
-
-    // Обработка CORS preflight
-    if (!has_content_length) {
-        try sendResponse(
-            &writer.interface,
-            411,
-            "{\"error\":\"Content-Length required\"}",
-        );
-        return;
-    }
-
-    if (content_len == 0 or content_len > 4096) {
-        try sendResponse(
-            &writer.interface,
-            400,
-            "{\"error\":\"Invalid Content-Length\"}",
-        );
-        return;
-    }
-    // Проверяем endpoint
-    if (!is_post or !has_endpoint) {
+    if (!is_check_uid and !is_register_card and !is_register_by_token) {
         try sendResponse(
             &writer.interface,
             404,
@@ -315,106 +279,237 @@ fn handleConnection(
         );
         return;
     }
-
-    // Проверяем размер тела запроса
-    if (content_len == 0 or content_len > 4096) {
-        std.debug.print("400: Invalid Content-Length = {d}\n", .{content_len});
-
-        try sendResponse(
-            &writer.interface,
-            400,
-            "{\"error\":\"Invalid Content-Length\"}",
-        );
+    if (!has_content_length or content_len == 0 or content_len > 4096) {
+        try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid Content-Length\"}");
+        return;
+    }
+    if (!has_json_content_type) {
+        try sendResponse(&writer.interface, 400, "{\"error\":\"Content-Type must be application/json\"}");
         return;
     }
 
-    // Читаем тело запроса
     var body_buf: [4096]u8 = undefined;
     const body = body_buf[0..content_len];
-
-    reader.interface.readSliceAll(body) catch |err| {
-        std.debug.print("400: Failed to read body: {}\n", .{err});
-
-        try sendResponse(
-            &writer.interface,
-            400,
-            "{\"error\":\"Failed to read body\"}",
-        );
+    reader.interface.readSliceAll(body) catch {
+        try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid request body\"}");
         return;
     };
 
-    const clean_body = std.mem.trim(u8, body, " \t\r\n");
+    if (is_register_by_token) {
+        const RegistrationRequest = struct {
+            token: []const u8,
+            isu: []const u8,
+            full_name: ?[]const u8 = null,
+        };
 
-    std.debug.print(
-        "Received body ({d} bytes): {s}\n",
-        .{ clean_body.len, clean_body },
-    );
+        const parsed_form = std.json.parseFromSlice(
+            RegistrationRequest,
+            allocator,
+            std.mem.trim(u8, body, " \t\r\n"),
+            .{},
+        ) catch {
+            try sendResponse(
+                &writer.interface,
+                400,
+                "{\"error\":\"Invalid JSON\"}",
+            );
+            return;
+        };
+        defer parsed_form.deinit();
 
-    // Парсим JSON
+        const form = parsed_form.value;
+
+        // Token должен содержать 64 hex-символа
+        if (form.token.len != 64) {
+            try sendResponse(
+                &writer.interface,
+                400,
+                "{\"error\":\"Invalid token\"}",
+            );
+            return;
+        }
+
+        // ISU должен состоять из 6 цифр
+        if (form.isu.len != 6) {
+            try sendResponse(
+                &writer.interface,
+                400,
+                "{\"error\":\"Invalid ISU\"}",
+            );
+            return;
+        }
+
+        for (form.isu) |c| {
+            if (c < '0' or c > '9') {
+                try sendResponse(
+                    &writer.interface,
+                    400,
+                    "{\"error\":\"Invalid ISU\"}",
+                );
+                return;
+            }
+        }
+
+        // Проверяем, что token — hex
+        for (form.token) |c| {
+            const is_hex =
+                (c >= '0' and c <= '9') or
+                (c >= 'a' and c <= 'f') or
+                (c >= 'A' and c <= 'F');
+
+            if (!is_hex) {
+                try sendResponse(
+                    &writer.interface,
+                    400,
+                    "{\"error\":\"Invalid token\"}",
+                );
+                return;
+            }
+        }
+
+        // Хешируем token перед поиском в БД
+        var hash_bytes: [32]u8 = undefined;
+
+        std.crypto.hash.sha2.Sha256.hash(
+            form.token,
+            &hash_bytes,
+            .{},
+        );
+
+        const token_hash = std.fmt.bytesToHex(
+            hash_bytes,
+            .lower,
+        );
+
+        const result = db.registerCardByToken(
+            &token_hash,
+            form.isu,
+        ) catch {
+            try sendResponse(
+                &writer.interface,
+                500,
+                "{\"error\":\"Database error\"}",
+            );
+            return;
+        };
+
+        switch (result) {
+            .registered => {
+                try sendResponse(
+                    &writer.interface,
+                    201,
+                    "{\"status\":\"registered\"}",
+                );
+            },
+            .idempotent => {
+                try sendResponse(
+                    &writer.interface,
+                    200,
+                    "{\"status\":\"already_registered\"}",
+                );
+            },
+            .student_not_found => {
+                try sendResponse(
+                    &writer.interface,
+                    404,
+                    "{\"error\":\"Student not found\"}",
+                );
+            },
+            .invalid_token => {
+                try sendResponse(
+                    &writer.interface,
+                    404,
+                    "{\"error\":\"Invalid or expired token\"}",
+                );
+            },
+            .conflict => {
+                try sendResponse(
+                    &writer.interface,
+                    409,
+                    "{\"error\":\"Card registration conflict\"}",
+                );
+            },
+        }
+
+        return;
+    }
+
     const parsed = std.json.parseFromSlice(
         RFID.RFIDCardRequest,
         allocator,
-        clean_body,
+        std.mem.trim(u8, body, " \t\r\n"),
         .{ .allocate = .alloc_always },
-    ) catch |err| {
-        std.debug.print("JSON parse error: {}\n", .{err});
-
-        try sendResponse(
-            &writer.interface,
-            400,
-            "{\"error\":\"Invalid JSON format\"}",
-        );
+    ) catch {
+        try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid JSON format\"}");
         return;
     };
     defer parsed.deinit();
 
     const card = parsed.value;
-
-    // Проверяем длину UID
-    if (card.size == 0 or card.size > card.bytes.len) {
-        try sendResponse(
-            &writer.interface,
-            400,
-            "{\"error\":\"Invalid RFID UID size\"}",
-        );
+    if ((card.size != 4 and card.size != 7 and card.size != 10) or card.bytes.len != card.size) {
+        try sendResponse(&writer.interface, 400, "{\"error\":\"Invalid RFID UID size\"}");
         return;
     }
 
-    // Форматируем UID в HEX
-    var hex_buf: [32]u8 = undefined;
+    var hex_buf: [20]u8 = undefined;
     var hex_len: usize = 0;
-
     const hex_digits = "0123456789ABCDEF";
-
-    for (card.bytes[0..card.size]) |byte| {
+    for (card.bytes) |byte| {
         hex_buf[hex_len] = hex_digits[@intCast(byte >> 4)];
         hex_buf[hex_len + 1] = hex_digits[@intCast(byte & 0x0F)];
-
         hex_len += 2;
     }
-
     const uid_hex = hex_buf[0..hex_len];
 
-    std.debug.print(
-        "Received RFID UID: {s} (size: {d})\n",
-        .{ uid_hex, card.size },
-    );
+    if (is_register_card) {
+        const isu = card.isu orelse {
+            try sendResponse(&writer.interface, 400, "{\"error\":\"ISU is required\"}");
+            return;
+        };
+        if (isu.len != 6) {
+            try sendResponse(
+                &writer.interface,
+                400,
+                "{\"error\":\"ISU must contain 6 digits\"}",
+            );
+            return;
+        }
 
-    // Проверяем карту через PostgreSQL
-    const check_res = db.checkAndProcessCard(uid_hex) catch |err| {
-        std.debug.print("Database error: {}\n", .{err});
+        for (isu) |c| {
+            if (c < '0' or c > '9') {
+                try sendResponse(
+                    &writer.interface,
+                    400,
+                    "{\"error\":\"ISU must contain 6 digits\"}",
+                );
+                return;
+            }
+        }
 
-        try sendResponse(
-            &writer.interface,
-            500,
-            "{\"error\":\"Database processing failed\"}",
-        );
+        const registration = db.registerCard(uid_hex, isu) catch {
+            std.debug.print("Database registration error\n", .{});
+            try sendResponse(&writer.interface, 500, "{\"error\":\"Registration failed\"}");
+            return;
+        };
+
+        switch (registration) {
+            .registered => try sendResponse(&writer.interface, 201, "{\"ok\":true}"),
+            .idempotent => try sendResponse(&writer.interface, 200, "{\"ok\":true}"),
+            .student_not_found => try sendResponse(&writer.interface, 404, "{\"error\":\"Student not found\"}"),
+            .conflict => try sendResponse(&writer.interface, 409, "{\"error\":\"Card or student already linked\"}"),
+        }
+        return;
+    }
+
+    const check_result = db.checkAndProcessCard(uid_hex) catch {
+        std.debug.print("Database card check error\n", .{});
+        try sendResponse(&writer.interface, 500, "{\"error\":\"Database processing failed\"}");
         return;
     };
 
     // Формируем JSON-ответ
     // Если карта зарегистрирована
-    if (check_res) |res| {
+    if (check_result) |res| {
         var resp_buf: [256]u8 = undefined;
 
         const resp_json = try std.fmt.bufPrint(
@@ -427,10 +522,7 @@ fn handleConnection(
             },
         );
 
-        const http_status: u16 = if (res.allowed)
-            200
-        else
-            409;
+        const http_status: u16 = if (res.allowed) 200 else 409;
 
         try sendResponse(
             &writer.interface,
@@ -530,11 +622,13 @@ fn sendResponse(
 ) !void {
     const status_text = switch (status) {
         200 => "OK",
+        201 => "Created",
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
         411 => "Length Required",
         500 => "Internal Server Error",
+        403 => "Forbidden",
         else => "Internal Server Error",
     };
 
@@ -582,9 +676,7 @@ fn sendStatsResponse(
     writer: *std.Io.Writer,
     db: *Database,
 ) !void {
-    const stats = db.getStats() catch |err| {
-        std.debug.print("Stats database error: {}\n", .{err});
-
+    const stats = db.getStats() catch {
         try sendResponse(
             writer,
             500,
@@ -647,9 +739,7 @@ fn sendHistoryResponse(
     writer: *std.Io.Writer,
     db: *Database,
 ) !void {
-    const history = db.getHistory() catch |err| {
-        std.debug.print("History database error: {}\n", .{err});
-
+    const history = db.getHistory() catch {
         try sendResponse(
             writer,
             500,
