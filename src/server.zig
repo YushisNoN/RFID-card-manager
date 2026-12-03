@@ -1108,3 +1108,247 @@ fn sendCardsResponse(
 
     try sendResponse(writer, 200, buffer[0..offset]);
 }
+
+fn parseCameraCount(request: []const u8) ?u32 {
+    const target_start = std.mem.indexOf(
+        u8,
+        request,
+        "GET ",
+    ) orelse return null;
+
+    const target = request[target_start + 4 ..];
+
+    const target_end = std.mem.indexOfScalar(
+        u8,
+        target,
+        ' ',
+    ) orelse return null;
+
+    const url = target[0..target_end];
+
+    const query_start = std.mem.indexOfScalar(
+        u8,
+        url,
+        '?',
+    ) orelse return null;
+
+    const query = url[query_start + 1 ..];
+
+    var params = std.mem.splitScalar(u8, query, '&');
+
+    while (params.next()) |param| {
+        var pair = std.mem.splitScalar(u8, param, '=');
+
+        const key = pair.next() orelse continue;
+        const value = pair.next() orelse continue;
+
+        if (!std.mem.eql(u8, key, "state")) {
+            continue;
+        }
+
+        return std.fmt.parseInt(u32, value, 10) catch return null;
+    }
+
+    return null;
+}
+
+fn handleCameraStat(
+    writer: *std.Io.Writer,
+    db: *Database,
+    request: []const u8,
+) !void {
+    const count = parseCameraCount(request) orelse {
+        try sendResponse(
+            writer,
+            400,
+            "{\"error\":\"Invalid state parameter\"}",
+        );
+        return;
+    };
+
+    // Здесь сохраняем количество плат,
+    // полученное от камеры.
+    db.updateCameraCount(count) catch {
+        try sendResponse(
+            writer,
+            500,
+            "{\"error\":\"Failed to update camera count\"}",
+        );
+        return;
+    };
+
+    try sendResponse(
+        writer,
+        200,
+        "{\"ok\":true}",
+    );
+}
+
+fn isValidIsu(isu: []const u8) bool {
+    if (isu.len != 6) return false;
+    for (isu) |c| {
+        if (c < '0' or c > '9') return false;
+    }
+    return true;
+}
+
+fn normalizeHexUid(input: []const u8, out: *[64]u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, input, " \t\r\n");
+    if (trimmed.len != 8 and trimmed.len != 14 and trimmed.len != 20) return null;
+    for (trimmed, 0..) |c, i| {
+        const is_hex = (c >= '0' and c <= '9') or
+            (c >= 'a' and c <= 'f') or
+            (c >= 'A' and c <= 'F');
+        if (!is_hex) return null;
+        out[i] = std.ascii.toUpper(c);
+    }
+    return out[0..trimmed.len];
+}
+
+fn appendJsonEscaped(buf: []u8, offset: *usize, text: []const u8) !void {
+    for (text) |c| {
+        const esc: []const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            else => {
+                if (c < 0x20) continue;
+                if (offset.* >= buf.len) return error.NoSpaceLeft;
+                buf[offset.*] = c;
+                offset.* += 1;
+                continue;
+            },
+        };
+        if (offset.* + esc.len > buf.len) return error.NoSpaceLeft;
+        @memcpy(buf[offset.* .. offset.* + esc.len], esc);
+        offset.* += esc.len;
+    }
+}
+
+fn sendCardsResponse(
+    allocator: std.mem.Allocator,
+    writer: *std.Io.Writer,
+    db: *Database,
+) !void {
+    const cards = db.getCards(allocator) catch {
+        try sendResponse(writer, 500, "{\"error\":\"Failed to get cards\"}");
+        return;
+    };
+    defer allocator.destroy(cards);
+
+    const buffer = try allocator.alloc(u8, 65536);
+    defer allocator.free(buffer);
+
+    var offset: usize = 0;
+    const prefix = "{\"items\":[";
+    @memcpy(buffer[0..prefix.len], prefix);
+    offset += prefix.len;
+
+    for (cards.entries[0..cards.len], 0..) |entry, index| {
+        const head = try std.fmt.bufPrint(
+            buffer[offset..],
+            "{s}{{\"uid\":\"{s}\",\"isu\":\"{s}\",\"full_name\":\"",
+            .{
+                if (index == 0) "" else ",",
+                entry.uid[0..entry.uid_len],
+                entry.isu[0..entry.isu_len],
+            },
+        );
+        offset += head.len;
+
+        try appendJsonEscaped(buffer, &offset, entry.full_name[0..entry.full_name_len]);
+
+        const tail = try std.fmt.bufPrint(
+            buffer[offset..],
+            "\",\"issued\":{s},\"issued_at\":{d}}}",
+            .{
+                if (entry.issued) "true" else "false",
+                entry.issued_at_ms,
+            },
+        );
+        offset += tail.len;
+    }
+
+    const suffix = "]}";
+    @memcpy(buffer[offset .. offset + suffix.len], suffix);
+    offset += suffix.len;
+
+    try sendResponse(writer, 200, buffer[0..offset]);
+}
+
+fn parseCameraCount(request: []const u8) ?u32 {
+    const target_start = std.mem.indexOf(
+        u8,
+        request,
+        "GET ",
+    ) orelse return null;
+
+    const target = request[target_start + 4 ..];
+
+    const target_end = std.mem.indexOfScalar(
+        u8,
+        target,
+        ' ',
+    ) orelse return null;
+
+    const url = target[0..target_end];
+
+    const query_start = std.mem.indexOfScalar(
+        u8,
+        url,
+        '?',
+    ) orelse return null;
+
+    const query = url[query_start + 1 ..];
+
+    var params = std.mem.splitScalar(u8, query, '&');
+
+    while (params.next()) |param| {
+        var pair = std.mem.splitScalar(u8, param, '=');
+
+        const key = pair.next() orelse continue;
+        const value = pair.next() orelse continue;
+
+        if (!std.mem.eql(u8, key, "state")) {
+            continue;
+        }
+
+        return std.fmt.parseInt(u32, value, 10) catch return null;
+    }
+
+    return null;
+}
+
+fn handleCameraStat(
+    writer: *std.Io.Writer,
+    db: *Database,
+    request: []const u8,
+) !void {
+    const count = parseCameraCount(request) orelse {
+        try sendResponse(
+            writer,
+            400,
+            "{\"error\":\"Invalid state parameter\"}",
+        );
+        return;
+    };
+
+    // Здесь сохраняем количество плат,
+    // полученное от камеры.
+    db.updateCameraCount(count) catch {
+        try sendResponse(
+            writer,
+            500,
+            "{\"error\":\"Failed to update camera count\"}",
+        );
+        return;
+    };
+
+    try sendResponse(
+        writer,
+        200,
+        "{\"ok\":true}",
+    );
+}
