@@ -173,7 +173,9 @@ fn handleConnection(
         std.mem.startsWith(u8, request, "GET /api/history?");
     const is_check_uid = std.mem.startsWith(u8, request, "POST /api/checkUID ");
     const is_register_card = std.mem.startsWith(u8, request, "POST /api/cards/new ");
-    const is_get_camera_stat = std.mem.startsWith(u8, request, "GET /api/stat?");
+    const is_get_camera_stat =
+    std.mem.startsWith(u8, request, "GET /api/stat?") or
+    std.mem.startsWith(u8, request, "GET /api/stat ");
 
     const is_register_by_token =
         std.mem.startsWith(u8, request, "POST /api/register-card ");
