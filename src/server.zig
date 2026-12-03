@@ -182,12 +182,12 @@ fn handleConnection(
     const target = request[target_start .. target_start + second_space];
 
     // Не выводим query-параметры: там могут быть токены.
-    const path = if (std.mem.indexOfScalar(u8, target, '?')) |q|
+    const request_path  = if (std.mem.indexOfScalar(u8, target, '?')) |q|
         target[0..q]
     else
         target;
 
-    std.log.info("Request: {s} {s}", .{ method, path });
+    std.log.info("Request: {s} {s}", .{ method, request_path });
 
     const is_get_stats = std.mem.startsWith(u8, request, "GET /api/stats ");
     const is_get_history =
