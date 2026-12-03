@@ -173,6 +173,7 @@ fn handleConnection(
         std.mem.startsWith(u8, request, "GET /api/history?");
     const is_check_uid = std.mem.startsWith(u8, request, "POST /api/checkUID ");
     const is_register_card = std.mem.startsWith(u8, request, "POST /api/cards/new ");
+    const is_get_camera_stat = std.mem.startsWith(u8, request, "GET /api/stat?");
 
     const is_register_by_token =
         std.mem.startsWith(u8, request, "POST /api/register-card ");
@@ -209,6 +210,33 @@ fn handleConnection(
     }
     if (is_get_history) {
         try sendHistoryResponse(&writer.interface, db);
+        return;
+    }
+
+    if (is_get_camera_stat) {
+        const count = parseCameraCount(request) orelse {
+            try sendResponse(
+                &writer.interface,
+                400,
+                "{\"error\":\"Invalid state parameter\"}",
+            );
+            return;
+        };
+
+        db.updateCameraCount(count) catch {
+            try sendResponse(
+                &writer.interface,
+                500,
+                "{\"error\":\"Failed to update camera count\"}",
+            );
+            return;
+        };
+
+        try sendResponse(
+            &writer.interface,
+            200,
+            "{\"ok\":true}",
+        );
         return;
     }
 
@@ -804,4 +832,79 @@ fn sendCustomResponse(
     );
 
     try writer.flush();
+}
+
+fn parseCameraCount(request: []const u8) ?u32 {
+    const target_start = std.mem.indexOf(
+        u8,
+        request,
+        "GET ",
+    ) orelse return null;
+
+    const target = request[target_start + 4 ..];
+
+    const target_end = std.mem.indexOfScalar(
+        u8,
+        target,
+        ' ',
+    ) orelse return null;
+
+    const url = target[0..target_end];
+
+    const query_start = std.mem.indexOfScalar(
+        u8,
+        url,
+        '?',
+    ) orelse return null;
+
+    const query = url[query_start + 1 ..];
+
+    var params = std.mem.splitScalar(u8, query, '&');
+
+    while (params.next()) |param| {
+        var pair = std.mem.splitScalar(u8, param, '=');
+
+        const key = pair.next() orelse continue;
+        const value = pair.next() orelse continue;
+
+        if (!std.mem.eql(u8, key, "state")) {
+            continue;
+        }
+
+        return std.fmt.parseInt(u32, value, 10) catch return null;
+    }
+
+    return null;
+}
+
+fn handleCameraStat(
+    writer: *std.Io.Writer,
+    db: *Database,
+    request: []const u8,
+) !void {
+    const count = parseCameraCount(request) orelse {
+        try sendResponse(
+            writer,
+            400,
+            "{\"error\":\"Invalid state parameter\"}",
+        );
+        return;
+    };
+
+    // Здесь сохраняем количество плат,
+    // полученное от камеры.
+    db.updateCameraCount(count) catch {
+        try sendResponse(
+            writer,
+            500,
+            "{\"error\":\"Failed to update camera count\"}",
+        );
+        return;
+    };
+
+    try sendResponse(
+        writer,
+        200,
+        "{\"ok\":true}",
+    );
 }

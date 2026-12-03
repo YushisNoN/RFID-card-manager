@@ -148,6 +148,16 @@ pub const Database = struct {
             \\);
         ;
 
+        const create_camera_state =
+            \\CREATE TABLE IF NOT EXISTS camera_state (
+            \\    id SMALLINT PRIMARY KEY CHECK (id = 1),
+            \\    observed_count INTEGER NOT NULL CHECK (observed_count >= 0),
+            \\    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            \\);
+        ;
+
+        
+
         // Миграция существующей БД: старые карты могли быть созданы без ИСУ.
         const add_isu_column =
             \\ALTER TABLE card_issuances
@@ -207,6 +217,7 @@ pub const Database = struct {
         _ = try self.pool.exec(create_cards, .{});
         _ = try self.pool.exec(add_isu_column, .{});
         _ = try self.pool.exec(create_isu_index, .{});
+        _ = try self.pool.exec(create_camera_state, .{});
 
         _ = try self.pool.exec(add_student_fk, .{});
         _ = try self.pool.exec(registration_tokens_query, .{});
@@ -657,7 +668,28 @@ pub const Database = struct {
 
         return registration_status;
     }
+
+    /// Сохраняет последнее количество плат,
+    /// обнаруженное камерой.
+    pub fn updateCameraCount(
+        self: *Database,
+        count: u32,
+    ) !void {
+        const query =
+            \\INSERT INTO camera_state
+            \\    (id, observed_count, updated_at)
+            \\VALUES
+            \\    (1, $1, NOW())
+            \\ON CONFLICT (id)
+            \\DO UPDATE SET
+            \\    observed_count = EXCLUDED.observed_count,
+            \\    updated_at = NOW();
+        ;
+
+        _ = try self.pool.exec(query, .{count});
+    }
 };
+
 
 /// Результат привязки UID к студенту.
 pub const RegistrationResult = enum {
