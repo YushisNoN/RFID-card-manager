@@ -107,13 +107,15 @@ fn mainloop(
     db: *Database,
 ) !void {
     while (true) {
-        const conn = net_server.accept(io) catch {
-            // Не записываем сетевые ошибки/попытки подключения в access-логи.
+        const conn = net_server.accept(io) catch |err| {
+            std.log.err("Failed to accept connection: {}", .{err});
             continue;
         };
 
         // Ошибки некорректных/оборванных клиентских запросов не логируются.
-        handleConnection(io, allocator, conn, db) catch {};
+        handleConnection(io, allocator, conn, db) catch |err| {
+            std.log.err("Request processing failed: {}", .{err});
+        };
     }
 }
 
@@ -166,6 +168,26 @@ fn handleConnection(
 
     const request_line = try reader.interface.takeDelimiterInclusive('\n');
     const request = std.mem.trimEnd(u8, request_line, "\r\n");
+
+    const first_space = std.mem.indexOfScalar(u8, request, ' ') orelse return;
+    const target_start = first_space + 1;
+
+    const second_space = std.mem.indexOfScalar(
+        u8,
+        request[target_start..],
+        ' ',
+    ) orelse return;
+
+    const method = request[0..first_space];
+    const target = request[target_start .. target_start + second_space];
+
+    // Не выводим query-параметры: там могут быть токены.
+    const path = if (std.mem.indexOfScalar(u8, target, '?')) |q|
+        target[0..q]
+    else
+        target;
+
+    std.log.info("Request: {s} {s}", .{ method, path });
 
     const is_get_stats = std.mem.startsWith(u8, request, "GET /api/stats ");
     const is_get_history =
@@ -233,7 +255,9 @@ fn handleConnection(
             return;
         };
 
-        db.updateCameraCount(count) catch {
+        db.updateCameraCount(count) catch |err| {
+            std.log.err("Failed to update camera count: {}", .{err});
+
             try sendResponse(
                 &writer.interface,
                 500,
@@ -725,6 +749,7 @@ fn sendResponse(
     status: u16,
     body: []const u8,
 ) !void {
+    std.log.info("Response: {d}", .{status});
     const status_text = switch (status) {
         200 => "OK",
         201 => "Created",
@@ -915,6 +940,7 @@ fn sendCustomResponse(
     content_type: []const u8,
     body: []const u8,
 ) !void {
+    std.log.info("Response: {d}", .{status});
     const status_text = switch (status) {
         200 => "OK",
         404 => "Not Found",
