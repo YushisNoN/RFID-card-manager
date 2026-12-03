@@ -1,6 +1,6 @@
 #  Гайд по ESP-IDF
 
-Официальная документация https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/build-system.html
+Официальная документация https://docs.espressif.com/projects/esp-idf/en/stable/esp32/api-guides/build-system.htmll
 
 ## Установка (Linux)
 
