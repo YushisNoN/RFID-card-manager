@@ -39,6 +39,29 @@ const RFID = @import("models/rfid.zig");
 const db_mod = @import("database/db.zig");
 const Database = db_mod.Database;
 
+const MAX_CONCURRENT_CONNECTIONS = 5;
+
+const ConnectionWorker = struct {
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    conn: std.Io.net.Stream,
+    db: *Database,
+    semaphore: *std.Io.Semaphore,
+};
+
+fn processConnection(ctx: ConnectionWorker) void {
+    defer ctx.semaphore.post(ctx.io);
+
+    handleConnection(
+        ctx.io,
+        ctx.allocator,
+        ctx.conn,
+        ctx.db,
+    ) catch |err| {
+        std.log.err("Request processing failed: {}", .{err});
+    };
+}
+
 /// Запускает HTTP-сервер приложения.
 ///
 /// Создаёт TCP-сервер, привязанный ко всем сетевым интерфейсам
@@ -106,16 +129,41 @@ fn mainloop(
     net_server: *net.Server,
     db: *Database,
 ) !void {
+    var semaphore: std.Io.Semaphore = .{
+        .permits = MAX_CONCURRENT_CONNECTIONS,
+    };
+
     while (true) {
+        semaphore.waitUncancelable(io);
+
         const conn = net_server.accept(io) catch |err| {
+            semaphore.post(io);
+
             std.log.err("Failed to accept connection: {}", .{err});
             continue;
         };
 
-        // Ошибки некорректных/оборванных клиентских запросов не логируются.
-        handleConnection(io, allocator, conn, db) catch |err| {
-            std.log.err("Request processing failed: {}", .{err});
+        const context = ConnectionWorker{
+            .io = io,
+            .allocator = allocator,
+            .conn = conn,
+            .db = db,
+            .semaphore = &semaphore,
         };
+
+        const thread = std.Thread.spawn(
+            .{},
+            processConnection,
+            .{context},
+        ) catch |err| {
+            conn.close(io);
+            semaphore.post(io);
+
+            std.log.err("Failed to spawn worker: {}", .{err});
+            continue;
+        };
+
+        thread.detach();
     }
 }
 
