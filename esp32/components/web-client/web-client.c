@@ -9,12 +9,12 @@
 //https://docs.espressif.com/projects/esp-idf/en/latest/esp32s3/api-reference/protocols/esp_http_client.html ESP offical
 
 
-#define HOST "httpbin.org"
-#define PORT 443
+#define HOST "91.92.43.183"
+#define PORT 80
 #define MAX_HTTP_RECV_BUFFER 512
 #define MAX_HTTP_OUTPUT_BUFFER 2048
-#define USERNAME "Im not so stupid to put my username and password in the code"
-#define PASSWORD "your_password"
+#define USERNAME "root"
+#define PASSWORD "Ok9t8TfT4qGCGUnb7flkkvLTQR9ODTse"
 
 static const char *TAG = "HTTP_CLIENT";
 
@@ -180,16 +180,18 @@ void send_state_log(uint32_t state) {
 
     esp_http_client_config_t config = {
         .host = HOST,
-        .path = "/state",
+        .path = "/api/stat", // (и "/get" в check_stud_uid)
         .query = query_string,
         .username = USERNAME,
-        .password = PASSWORD,  
+        .password = PASSWORD,
+        .timeout_ms = 5000,
         .auth_type = HTTP_AUTH_TYPE_BASIC,
         .event_handler = _http_event_handler,
-        .user_data = local_response_buffer, 
-        .transport_type = HTTP_TRANSPORT_OVER_SSL, 
-        .crt_bundle_attach = esp_crt_bundle_attach,
+        .user_data = local_response_buffer,
+        .transport_type = HTTP_TRANSPORT_OVER_TCP, // <-- Обычный HTTP вместо SSL!
     };
+
+    printf("[HTTP] Connecting to %s:%d...\n", HOST, PORT);
 
     esp_http_client_handle_t client = esp_http_client_init(&config);
 
@@ -197,17 +199,14 @@ void send_state_log(uint32_t state) {
     esp_err_t err = esp_http_client_perform(client);
 
     if (err == ESP_OK) {
-        if (esp_http_client_get_status_code(client) == 200 && strlen(local_response_buffer) > 0) {
-
-            ESP_LOGI(TAG, "Response: %s", local_response_buffer);
-
-        }
-
+        int status = esp_http_client_get_status_code(client);
+        ESP_LOGI(TAG, "HTTP Status = %d, Content-Length = %lld, Body = '%s'",
+                 status,
+                 esp_http_client_get_content_length(client),
+                 local_response_buffer);
     } else {
-
         ESP_LOGE(TAG, "HTTP GET request failed: %s", esp_err_to_name(err));
-
     }
-    
+    esp_http_client_cleanup(client);
 
 }

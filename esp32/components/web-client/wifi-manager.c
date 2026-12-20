@@ -7,8 +7,8 @@
 #include "nvs_flash.h"
 #include <assert.h>
 
-#define WIFI_SSID "START_1379"
-#define WIFI_PASSWORD "89215902115"
+#define WIFI_SSID "vladimirasd"
+#define WIFI_PASSWORD "asdwsxasd123"
 #define MAX_WIFI_RECONNECT 5
 #define TIMER_WAIT 5 * 1000000
 
@@ -101,10 +101,13 @@ void wifi_init_sta(void)
 
     wifi_config_t wifi_config = {
         .sta = {
-            .ssid = WIFI_SSID,
             .password = WIFI_PASSWORD,
         },
     };
+
+    // Копируем ровно 32 байта без завершающего '\0'
+    memcpy(wifi_config.sta.ssid, WIFI_SSID, sizeof(wifi_config.sta.ssid));
+
     //Выбираем режим и опять задаем конфиг
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
 

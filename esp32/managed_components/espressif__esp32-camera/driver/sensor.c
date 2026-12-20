@@ -57,6 +57,8 @@ camera_sensor_info_t *esp_camera_sensor_get_info(sensor_id_t *id)
 {
     for (int i = 0; i < CAMERA_MODEL_MAX; i++) {
         if (id->PID == camera_sensor[i].pid) {
+            printf("Detected camera PID=0x%02x VER=0x%02x MIDL=0x%02x MIDH=0x%02x\n",
+                id->PID, id->VER, id->MIDL, id->MIDH);
             return (camera_sensor_info_t *)&camera_sensor[i];
         }
     }

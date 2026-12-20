@@ -3,12 +3,14 @@
 #include "coco_detect.hpp"
 #include "dl_image.hpp"
 #include "esp_camera.h"
+#include "CV-agregator.h"
 
 COCODetect *detect = NULL;
 
+
 extern "C" void init_detect(void)
 {
-    detect = new COCODetect(COCODetect::YOLO11N_S8_V1);
+    detect = new COCODetect(COCODetect::YOLO11N_320_S8_V1);
 }
 
 
@@ -53,3 +55,31 @@ extern "C" void deinit_detect(void)
     delete detect;
 }
 
+struct result_vector process_rgb565_image(camera_fb_t *fb) {
+    // 3. Формируем img_t для детектора
+    dl::image::img_t img;
+    img.data     = fb->buf;
+    img.width    = fb->width;
+    img.height   = fb->height;
+    img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565BE;
+
+    // 4. Запускаем детектор
+    std::list<dl::detect::result_t> &res = detect->run(img);
+
+    result_vector results = {0, 0, NULL};
+    printf("Detected : %d\n", res.size());
+    for (auto &box : res) {
+
+        struct result r = {
+            .category = static_cast<uint32_t>(box.category),
+            .score    = box.score,
+            .x        = static_cast<uint32_t>((box.box[0] + box.box[2]) / 2),
+            .y        = static_cast<uint32_t>((box.box[1] + box.box[3]) / 2),
+            .cnt      = 1u,
+        };
+        push(&results, r);
+    }
+
+
+    return results;
+}

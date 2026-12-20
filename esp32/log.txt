@@ -1,0 +1,317 @@
+Adding "flash"'s dependency "all" to list of commands with default set of options.
+[1/4] cd /home/vladimir/RFID-card-manager/esp32/build && /home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python /home/vladimir/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /home/vladimir/RFID-card-manager/esp32/build/partition_table/partition-table.bin /home/vladimir/RFID-card-manager/esp32/build/esp32.bin
+esp32.bin binary size 0x427af0 bytes. Smallest app partition is 0xc00000 bytes. 0x7d8510 bytes (65%) free.
+[2/4] Performing build step for 'bootloader'
+[1/1] cd /home/vladimir/RFID-card-manager/esp32/build/bootloader && /home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python /home/vladimir/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /home/vladimir/RFID-card-manager/esp32/build/bootloader/bootloader.bin
+Bootloader binary size 0x4ff0 bytes. 0x3010 bytes (38%) free.
+[3/4] No install step for 'bootloader'
+[4/4] Completed 'bootloader'
+Executing action: all (aliases: build)
+Running ninja in directory /home/vladimir/RFID-card-manager/esp32/build
+Executing "ninja all"...
+Executing action: flash
+Running ninja in directory /home/vladimir/RFID-card-manager/esp32/build
+Executing "ninja flash"...
+[1/5] cd /home/vladimir/RFID-card-manager/esp32/build && /home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python /home/vladimir/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app /home/vladimir/RFID-card-manager/esp32/build/partition_table/partition-table.bin /home/vladimir/RFID-card-manager/esp32/build/esp32.bin
+esp32.bin binary size 0x427af0 bytes. Smallest app partition is 0xc00000 bytes. 0x7d8510 bytes (65%) free.
+[2/5] Performing build step for 'bootloader'
+[1/1] cd /home/vladimir/RFID-card-manager/esp32/build/bootloader && /home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python /home/vladimir/esp/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 /home/vladimir/RFID-card-manager/esp32/build/bootloader/bootloader.bin
+Bootloader binary size 0x4ff0 bytes. 0x3010 bytes (38%) free.
+[3/5] No install step for 'bootloader'
+[4/5] Completed 'bootloader'
+[4/5] Running utility command for flash
+esptool --chip esp32s3 -p /dev/ttyACM0 -b 460800 --before=default-reset --after=hard-reset write-flash --flash-mode dio --flash-freq 80m --flash-size 16MB 0x0 bootloader/bootloader.bin 0x8000 partition_table/partition-table.bin 0x10000 esp32.bin --diff-with bootloader/bootloader_flashed.bin partition_table/partition-table_flashed.bin esp32_flashed.bin
+esptool v5.6.0
+Serial port /dev/ttyACM0:
+Connecting....
+Connected to ESP32-S3 on /dev/ttyACM0:
+Chip type:          ESP32-S3 (QFN56) (revision v0.2)
+Features:           Wi-Fi, BT 5 (LE), Dual Core + LP Core, 240MHz, Embedded PSRAM 8MB (AP_3v3)
+Crystal frequency:  40MHz
+MAC:                90:70:69:ea:a3:3c
+
+Uploading stub flasher...
+Running stub flasher...
+Stub flasher running.
+Changing baud rate to 460800...
+Changed.
+
+Configuring flash size...
+
+Writing 'bootloader/bootloader.bin' at 0x00000000...
+SHA digest in image updated.
+SHA digest in image updated.
+No changed sectors found, verifying if data is in flash...
+'bootloader/bootloader.bin' at 0x00000000 verified.
+
+Writing 'partition_table/partition-table.bin' at 0x00008000...
+No changed sectors found, verifying if data is in flash...
+'partition_table/partition-table.bin' at 0x00008000 verified.
+
+Writing 'esp32.bin' at 0x00010000...
+Changed data sectors found, fast reflashing...
+Reflashing 1 changed sector at 0x00010000...
+Flash will be erased from 0x00010000 to 0x00010fff...
+Compressed 4096 bytes to 2040...
+Writing at 0x00011000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 1.99kB/1.99kB [0s] 
+Wrote 4096 bytes (2040 compressed) at 0x00010000 in 0.0 seconds (670.5 kbit/s).
+Reflashing 1 changed sector at 0x00017000...
+Flash will be erased from 0x00017000 to 0x00017fff...
+Compressed 4096 bytes to 1518...
+Writing at 0x00018000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 1.48kB/1.48kB [0s] 
+Wrote 4096 bytes (1518 compressed) at 0x00017000 in 0.0 seconds (885.2 kbit/s).
+Reflashing 1 changed sector at 0x00311000...
+Flash will be erased from 0x00311000 to 0x00311fff...
+Compressed 4096 bytes to 2703...
+Writing at 0x00312000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 2.64kB/2.64kB [0s] 
+Wrote 4096 bytes (2703 compressed) at 0x00311000 in 0.1 seconds (520.3 kbit/s).
+Reflashing 1 changed sector at 0x00437000...
+Flash will be erased from 0x00437000 to 0x00437fff...
+Compressed 4096 bytes to 1939...
+Writing at 0x00438000 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100.0% 1.89kB/1.89kB [0s] 
+Wrote 4096 bytes (1939 compressed) at 0x00437000 in 0.1 seconds (595.1 kbit/s).
+Verifying written data...
+Hash of data verified.
+
+Hard resetting via RTS pin...
+Executing action: monitor
+Running idf_monitor in directory /home/vladimir/RFID-card-manager/esp32
+Executing "/home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python /home/vladimir/esp/esp-idf/tools/idf_monitor.py -p /dev/ttyACM0 -b 115200 --toolchain-prefix xtensa-esp32s3-elf- --target esp32s3 --revision 0 /home/vladimir/RFID-card-manager/esp32/build/esp32.elf /home/vladimir/RFID-card-manager/esp32/build/bootloader/bootloader.elf -m '/home/vladimir/.espressif/python_env/idf6.2_py3.14_env/bin/python' '/home/vladimir/esp/esp-idf/tools/idf.py'"...
+ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x1 (POWERON),boot:0x3c (SPI_FAST_FLASH_BOOT)
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x1408
+load:0x403c8700,len:0xd4c
+load:0x403cb700,len:0x2e40
+entry 0x403c88e8
+[0;32mI (24) boot: ESP-IDF v6.1-dev-8440-gab95e70748 2nd stage bootloader[0m
+[0;32mI (25) boot: compile time Oct 26 2026 22:06:05[0m
+[0;32mI (25) boot: chip revision: v0.2[0m
+[0;32mI (26) boot.esp32s3: Boot SPI Speed : 80MHz[0m
+[0;32mI (30) boot.esp32s3: SPI Mode       : DIO[0m
+[0;32mI (34) boot.esp32s3: SPI Flash Size : 16MB[0m
+[0;32mI (38) boot: Partition Table:[0m
+[0;32mI (40) boot: ## Label            Usage          Type ST Offset   Length[0m
+[0;32mI (47) boot:  0 nvs              WiFi data        01 02 00009000 00006000[0m
+[0;32mI (53) boot:  1 phy_init         RF data          01 01 0000f000 00001000[0m
+[0;32mI (60) boot:  2 factory          factory app      00 00 00010000 00c00000[0m
+[0;32mI (66) esp_image: segment 0: paddr=00010020 vaddr=3c120020 size=2f4f58h (3100504) map[0m
+[0;32mI (649) esp_image: segment 1: paddr=00304f80 vaddr=3fc95500 size=06094h ( 24724) load[0m
+[0;32mI (655) esp_image: segment 2: paddr=0030b01c vaddr=40374000 size=04ffch ( 20476) load[0m
+[0;32mI (660) esp_image: segment 3: paddr=00310020 vaddr=42000020 size=11b650h (1160784) map[0m
+[0;32mI (876) esp_image: segment 4: paddr=0042b678 vaddr=40378ffc size=0c424h ( 50212) load[0m
+[0;32mI (888) esp_image: segment 5: paddr=00437aa4 vaddr=50000000 size=00024h (    36) load[0m
+[0;32mI (895) boot: Loaded app from partition at offset 0x10000[0m
+[0;32mI (901) octal_psram: vendor id    : 0x0d (AP)[0m
+[0;32mI (901) octal_psram: dev id       : 0x02 (generation 3)[0m
+[0;32mI (901) octal_psram: density      : 0x03 (64 Mbit)[0m
+[0;32mI (903) octal_psram: good-die     : 0x01 (Pass)[0m
+[0;32mI (908) octal_psram: Latency      : 0x01 (Fixed)[0m
+[0;32mI (912) octal_psram: VCC          : 0x01 (3V)[0m
+[0;32mI (916) octal_psram: SRF          : 0x01 (Fast Refresh)[0m
+[0;32mI (921) octal_psram: BurstType    : 0x01 (Hybrid Wrap)[0m
+[0;32mI (926) octal_psram: BurstLen     : 0x01 (32 Byte)[0m
+[0;32mI (930) octal_psram: Readlatency  : 0x02 (10 cycles@Fixed)[0m
+[0;32mI (936) octal_psram: DriveStrength: 0x00 (1/1)[0m
+[0;32mI (940) esp_psram: Found 8MB PSRAM device[0m
+[0;32mI (943) esp_psram: Speed: 40MHz[0m
+[0;32mI (1337) mmu_psram: Read only data copied and mapped to SPIRAM[0m
+[0;32mI (1338) cpu_start: Multicore app[0m
+[0;32mI (1795) esp_psram: SPI SRAM memory test OK[0m
+[0;32mI (1803) cpu_start: GPIO 44 and 43 are used as console UART I/O pins[0m
+[0;32mI (1804) cpu_start: Pro cpu start user code[0m
+[0;32mI (1804) cpu_start: cpu freq: 240000000 Hz[0m
+[0;32mI (1806) app_init: Application information:[0m
+[0;32mI (1810) app_init: Project name:     esp32[0m
+[0;32mI (1813) app_init: App version:      49d25d3-dirty[0m
+[0;32mI (1818) app_init: Compile time:     Oct 30 2026 20:34:30[0m
+[0;32mI (1823) app_init: ELF file SHA256:  603a7d434...[0m
+[0;32mI (1827) app_init: ESP-IDF:          v6.1-dev-8440-gab95e70748[0m
+[0;32mI (1833) efuse_init: Min chip rev:     v0.0[0m
+[0;32mI (1837) efuse_init: Max chip rev:     v0.99 [0m
+[0;32mI (1841) efuse_init: Chip rev:         v0.2[0m
+[0;32mI (1845) heap_init: Initializing. RAM available for dynamic allocation:[0m
+[0;32mI (1851) heap_init: At 3FC9DDF0 len 0004B920 (302 KiB): RAM[0m
+[0;32mI (1857) heap_init: At 3FCE9710 len 00005724 (21 KiB): RAM[0m
+[0;32mI (1862) heap_init: At 3FCF0000 len 00008000 (32 KiB): DRAM[0m
+[0;32mI (1867) heap_init: At 600FE000 len 00001FE8 (7 KiB): RTCRAM[0m
+[0;32mI (1873) esp_psram: Adding pool of 5120K of PSRAM memory to heap allocator[0m
+[0;32mI (1879) esp_psram: Adding pool of 44K of PSRAM memory gap generated due to end address alignment of drom to the heap allocator[0m
+[0;32mI (1891) spi_flash: detected chip: mxic[0m
+[0;32mI (1894) spi_flash: flash io: dio[0m
+[0;32mI (1897) sleep_gpio: Configure to isolate all GPIO pins in sleep state[0m
+[0;32mI (1903) sleep_gpio: Enable automatic switching of GPIO sleep configuration[0m
+[0;32mI (1910) main_task: Started on CPU0[0m
+[0;32mI (1920) esp_psram: Reserving pool of 32K of internal memory for DMA/internal allocations[0m
+[0;32mI (1920) main_task: Calling app_main()[0m
+Staring init
+[0;32mI (1930) s3 ll_cam: DMA Channel=0[0m
+[0;32mI (1930) cam_hal: cam init ok[0m
+[0;32mI (1930) sccb-ng: pin_sda 21 pin_scl 20[0m
+[0;32mI (1930) sccb-ng: sccb_i2c_port=1[0m
+[0;32mI (1950) camera: Camera PID=0x26 VER=0x42 MIDL=0x7f MIDH=0xa2[0m
+Detected camera PID=0x26 VER=0x42 MIDL=0xa2 MIDH=0x7f
+[0;32mI (1950) camera: Detected OV2640 camera[0m
+[0;32mI (1950) camera: Detected camera at address=0x30[0m
+[0;32mI (2030) cam_hal: PSRAM DMA mode enabled[0m
+[0;32mI (2030) s3 ll_cam: node_size: 3840, nodes_per_line: 1, lines_per_node: 4[0m
+[0;32mI (2030) s3 ll_cam: dma_half_buffer_min:  3840, dma_half_buffer: 15360, lines_per_half_buffer: 16, dma_buffer_size: 307200[0m
+[0;32mI (2040) cam_hal: buffer_size: 307200, half_buffer_size: 15360, node_buffer_size: 3840, node_cnt: 80, total_cnt: 21[0m
+[0;32mI (2050) cam_hal: Allocating 322576 Byte frame buffer in PSRAM[0m
+[0;32mI (2050) cam_hal: Frame[0]: Offset: 16, Addr: 0x3C420910[0m
+[0;32mI (2060) cam_hal: cam config ok[0m
+[0;32mI (2060) ov2640: Set PLL: clk_2x: 1, clk_div: 7, pclk_auto: 1, pclk_div: 8[0m
+Ended init
+[0;33mW (2650) FbsLoader: CONFIG_SPIRAM_RODATA or CONFIG_SPIRAM_XIP_FROM_PSRAM option is on, fbs model is copied to PSRAM.[0m
+[0;33mW (2990) dl::Model: minimize() will delete unused inference variables, breaking model testing/debugging.[0m
+Score:0.739060 Category:0
+Score:0.377541 Category:68
+Score:0.440639 Category:62
+Score:0.689902 Category:0
+Score:0.817575 Category:0
+Score:0.622459 Category:0
+Score:0.597558 Category:0
+Score:0.731059 Category:0
+Score:0.377541 Category:63
+Score:0.830884 Category:0
+Score:0.880797 Category:0
+Score:0.594064 Category:0
+Score:0.733894 Category:0
+Score:0.753434 Category:0
+Score:0.676368 Category:0
+Score:0.437824 Category:0
+Score:0.320821 Category:0
+Score:0.650819 Category:0
+Score:0.679179 Category:0
+Score:0.437824 Category:0
+Score:0.622459 Category:0
+Score:0.377541 Category:0
+Score:0.731059 Category:0
+Score:0.731059 Category:0
+Score:0.721826 Category:0
+Score:0.498934 Category:62
+Score:0.731059 Category:0
+Score:0.777300 Category:0
+Score:0.880797 Category:0
+Score:0.679179 Category:0
+Score:0.777560 Category:0
+Score:0.622459 Category:0
+Score:0.320821 Category:0
+Score:0.648719 Category:0
+Score:0.430227 Category:0
+Score:0.320821 Category:0
+Score:0.731059 Category:0
+Score:0.320821 Category:39
+Score:0.774317 Category:0
+Score:0.880797 Category:0
+Score:0.817575 Category:0
+Score:0.500000 Category:0
+Score:0.731059 Category:0
+Score:0.622459 Category:0
+Score:0.320821 Category:0
+Score:0.377541 Category:68
+Score:0.817575 Category:0
+Score:0.772907 Category:0
+Score:0.733561 Category:0
+Score:0.460426 Category:62
+Score:0.731059 Category:0
+Score:0.500000 Category:0
+Score:0.584914 Category:0
+Score:0.622459 Category:0
+Score:0.880797 Category:0
+Score:0.724997 Category:0
+Score:0.797005 Category:0
+Score:0.823227 Category:0
+Score:0.777300 Category:0
+Score:0.679179 Category:0
+Score:0.768258 Category:0
+Score:0.622459 Category:0
+Score:0.774317 Category:0
+Score:0.880797 Category:0
+Score:0.817575 Category:0
+Score:0.782674 Category:0
+Score:0.437824 Category:0
+Score:0.500000 Category:0
+Score:0.500000 Category:0
+Score:0.471640 Category:0
+Score:0.747027 Category:0
+Score:0.674687 Category:0
+Score:0.679179 Category:0
+Score:0.377541 Category:0
+Score:0.849186 Category:0
+Score:0.485470 Category:62
+Score:0.778350 Category:0
+Score:0.377541 Category:68
+Score:0.920208 Category:0
+Score:0.377541 Category:0
+Score:0.777300 Category:0
+Score:0.622459 Category:0
+Score:0.622459 Category:0
+Score:0.743837 Category:0
+Score:0.666544 Category:0
+Score:0.680430 Category:0
+Score:0.377541 Category:0
+Score:0.500000 Category:58
+Score:0.606543 Category:0
+Score:0.377541 Category:0
+Score:0.581640 Category:0
+Score:0.390689 Category:62
+Score:0.694961 Category:0
+Score:0.774317 Category:0
+Score:0.817575 Category:0
+Score:0.500000 Category:0
+Score:0.880797 Category:0
+Score:0.745670 Category:0
+Score:0.817761 Category:0
+Score:0.800146 Category:0
+Score:0.725256 Category:0
+Score:0.419548 Category:0
+Score:0.437824 Category:52
+Score:0.617641 Category:0
+Score:0.377541 Category:0
+Score:0.622459 Category:55
+Score:0.745972 Category:0
+Score:0.800540 Category:0
+Score:0.633253 Category:0
+Score:0.500000 Category:46
+Score:0.377541 Category:0
+Score:0.320821 Category:73
+Score:0.747167 Category:0
+Score:0.320821 Category:62
+Score:0.622459 Category:0
+Score:0.437824 Category:46
+Score:0.377541 Category:46
+Score:0.500000 Category:0
+Score:0.320821 Category:55
+Score:0.320821 Category:55
+Score:0.764978 Category:0
+Score:0.771783 Category:0
+Score:0.817575 Category:0
+Score:0.320821 Category:54
+Score:0.500000 Category:67
+Score:0.437824 Category:0
+Score:0.914396 Category:0
+Score:0.377541 Category:15
+Score:0.817575 Category:0
+Score:0.851953 Category:0
+Score:0.500000 Category:0
+Score:0.320821 Category:0
+Score:0.500000 Category:0
+Score:0.880797 Category:0
+Score:0.743159 Category:0
+Score:0.722244 Category:0
+Score:0.880797 Category:0
+Score:0.701116 Category:0
+Score:0.781289 Category:0
+Score:0.377541 Category:27
+Score:0.622459 Category:0
+Score:0.803976 Category:0
+Score:0.530141 Category:46
+Score:0.622459 Category:46
+Score:0.377541 Category:46
+Score:0.320821 Category:46
+Score:0.622459 Category:0
+Score:0.791561 Category:0
+Done
